@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub struct Brain {
     app: AppHandle,
@@ -39,6 +39,27 @@ pub struct Brain {
 
 pub fn emit(app: &AppHandle, kind: &str, request_id: Option<&str>, text: &str) {
     let _ = app.emit("agya-event", json!({ "kind": kind, "request_id": request_id, "text": text }));
+}
+
+/// How to start the brain: (program, arguments, working folder).
+///
+/// - Installed app: the packaged `agya-brain.exe` that ships inside the installer
+///   (built by brain/packaging/build_brain.py), so users don't need Python.
+/// - Development: `python -m agya_brain` from brain/.venv.
+/// AGYA_PYTHON / AGYA_BRAIN_DIR force the Python way.
+fn brain_command(app: &AppHandle) -> (PathBuf, Vec<&'static str>, PathBuf) {
+    let forced = std::env::var("AGYA_PYTHON").is_ok() || std::env::var("AGYA_BRAIN_DIR").is_ok();
+    if !forced && !cfg!(debug_assertions) {
+        if let Ok(res) = app.path().resource_dir() {
+            let dir = res.join("agya-brain");
+            let exe = dir.join("agya-brain.exe");
+            if exe.exists() {
+                return (exe, vec![], dir);
+            }
+        }
+    }
+    let dir = brain_dir();
+    (python_exe(&dir), vec!["-m", "agya_brain"], dir)
 }
 
 /// Where the Python project lives. Override with AGYA_BRAIN_DIR.
@@ -116,11 +137,10 @@ impl Brain {
         }
         self.stopping.store(false, Ordering::SeqCst);
         let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let dir = brain_dir();
-        let python = python_exe(&dir);
-        log!("starting brain: {} -m agya_brain (in {})", python.display(), dir.display());
-        let spawned = crate::win::hidden_command(&python)
-            .args(["-m", "agya_brain"])
+        let (program, args, dir) = brain_command(&self.app);
+        log!("starting brain: {} {} (in {})", program.display(), args.join(" "), dir.display());
+        let spawned = crate::win::hidden_command(&program)
+            .args(&args)
             .current_dir(&dir)
             .env("PYTHONUNBUFFERED", "1")
             .env("PYTHONIOENCODING", "utf-8")
@@ -135,7 +155,7 @@ impl Brain {
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
-                let msg = format!("Couldn't start the Python brain ({e}). Run `uv sync` in the brain folder.");
+                let msg = if cfg!(debug_assertions) { format!("Couldn't start the Python brain ({e}). Run `uv sync` in the brain folder.") } else { format!("Couldn't start Agya's AI process ({e}). Reinstalling Agya should fix this.") };
                 log!("{msg}");
                 emit(&self.app, "status", None, &msg);
                 return;

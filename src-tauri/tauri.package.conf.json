@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "publisher": "Agya",
+    "copyright": "MIT License · Agya contributors",
+    "category": "Productivity",
+    "shortDescription": "Agya — a voice and text assistant that controls your PC",
+    "longDescription": "Say \"Hey Agya\" or press Ctrl+Alt+J to open apps, search, control the volume and work inside apps, with a local or cloud AI model of your choice.",
+    "resources": {
+      "resources/agya-brain/": "agya-brain/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "startMenuFolder": "Agya",
+        "installerIcon": "icons/icon.ico",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

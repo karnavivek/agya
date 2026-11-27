@@ -111,6 +111,26 @@ cargo test --lib real_index -- --ignored --nocapture   # searches your real inst
 cargo test --lib real_windows -- --ignored --nocapture # prints what the LLM sees for open Notepad/Calculator windows
 ```
 
+## Make the installer (for people to download)
+
+```powershell
+npm run package
+```
+
+This packages the Python brain as a standalone program (`brain/packaging/build_brain.py`, so users don't need
+Python), then builds the app and its Windows installer:
+`src-tauri/target/release/bundle/nsis/Agya_0.1.0_x64-setup.exe`. Upload that file (e.g. to a GitHub Release).
+
+What people get when they run it:
+- Installs just for them (no admin prompt), with the Agya logo as the app and installer icon.
+- **Start menu** entry "Agya", a **"Create desktop shortcut"** checkbox and **"Run Agya"** at the end.
+- **Taskbar:** Windows doesn't let apps pin themselves; right-click Agya in the Start menu → *Pin to taskbar*.
+  While running, Agya also sits in the system tray (next to the clock).
+- On first use of voice, the speech model (~145 MB) downloads once. For the AI: install
+  [Ollama](https://ollama.com) for a free local model, or pick a cloud model and paste a key in settings (gear icon).
+- The installer isn't code-signed yet, so Windows SmartScreen shows "Windows protected your PC" the first time
+  (*More info → Run anyway*). Signing it removes that (a code-signing certificate, or Azure Trusted Signing).
+
 ## Settings
 
 `%APPDATA%\Agya\config.json` (created on first run):

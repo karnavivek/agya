@@ -21,3 +21,6 @@ __pycache__/
 
 # Your own voice recordings stay on this PC
 brain/voice_samples/
+# packaged brain (built by brain/packaging/build_brain.py)
+src-tauri/resources/
+brain/build/
