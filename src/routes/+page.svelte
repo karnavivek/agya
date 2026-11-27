@@ -68,6 +68,9 @@
   let confirmNote = $state("");
   let bubbleHover = $state(false);
   let lastDone = $state<{ ok: boolean; at: number } | null>(null);
+  // After a spoken task, Agya keeps listening a few seconds for the next one (no "Hey Agya").
+  let followUp = $state(false);
+  const FOLLOW_UP_S = 6;
   let history: string[] = [];
   let historyPos = -1;
   let nextId = 1;
@@ -78,8 +81,34 @@
   const current = $derived(tasks.findLast((t) => t.status === "running") ?? tasks.at(-1));
   const hotkey = $derived(status?.hotkey ?? "Ctrl+Alt+J");
   const bubbleState = $derived(
-    voice === "listening" ? "listening" : voice === "transcribing" || running ? "working" : lastDone ? (lastDone.ok ? "done" : "error") : "idle",
+    voice === "listening"
+      ? "listening"
+      : voice === "transcribing" || running
+        ? "working"
+        : followUp
+          ? "followup"
+          : lastDone
+            ? lastDone.ok
+              ? "done"
+              : "error"
+            : "idle",
   );
+  // The note beside the bubble once a task is finished.
+  const note = $derived(
+    mode === "bubble" && !running && voice === "idle" && lastDone
+      ? { ok: lastDone.ok, title: lastDone.ok ? "Task completed" : "Couldn't finish that", sub: followUp ? "Listening for your next task…" : "" }
+      : null,
+  );
+  let wideSent = false;
+  $effect(() => {
+    // Widen the bubble window (to the left) only while the note shows, so the empty
+    // space never blocks clicks on whatever is underneath.
+    const wide = !!note;
+    if (wide !== wideSent) {
+      wideSent = wide;
+      invoke("bubble_wide", { wide }).catch(() => {});
+    }
+  });
   const placeholder = $derived(
     voice === "listening" ? "Listening… release to send" : voice === "transcribing" ? "Transcribing…" : `Type a command, or hold ${hotkey} and speak`,
   );
@@ -102,6 +131,11 @@
     if (t) invoke("speak", { text: t });
   }
 
+  /** Errors can be long or technical (JSON from a cloud API): never read those aloud. */
+  function spokenError(text: string) {
+    return text.length > 140 || /[{}<>`_]|error \d{3}/i.test(text) ? "Sorry, that didn't work. The details are in the Agya window." : text;
+  }
+
   function setMode(m: Mode) {
     invoke("set_mode", { mode: m });
   }
@@ -122,11 +156,44 @@
     }, wait);
   }
 
+  /** A spoken task finished: show "Task completed", then listen FOLLOW_UP_S more seconds
+   *  for the next task. Silence → the bubble goes away. */
+  function startFollowUp(ok: boolean, reply = "") {
+    lastDone = { ok, at: Date.now() };
+    followUp = true;
+    clearTimeout(hideTimer);
+    if (mode !== "bubble") setMode("bubble");
+    invoke("follow_up", { seconds: FOLLOW_UP_S }).catch(() => {});
+    // The brain says when the time is up; this is only a backstop (its clock pauses
+    // while Agya speaks the reply, so allow for that).
+    const speaking = reply ? (reply.length / 13 + 1.5) * 1000 : 0;
+    hideTimer = setTimeout(endFollowUp, FOLLOW_UP_S * 1000 + speaking + 4000);
+  }
+
+  function endFollowUp() {
+    followUp = false;
+    clearTimeout(hideTimer);
+    if (mode !== "bubble" || running || voice !== "idle") return;
+    if (bubbleHover) return void (hideTimer = setTimeout(endFollowUp, 1500));
+    setMode("hidden");
+  }
+
   function finished(t: Task, ok: boolean) {
     t.status = ok ? "done" : "error";
     t.ms = Date.now() - t.startedAt;
-    if (mode === "bubble" && !tasks.some((x) => x.status === "running")) finishInBubble(ok);
+    const others = tasks.some((x) => x.status === "running");
+    if (t.source === "voice" && !others) startFollowUp(ok, t.result);
+    else if (mode === "bubble" && !others) finishInBubble(ok);
     scrollDown();
+  }
+
+  /** The "clear history" button: empty the feed and make the AI forget earlier commands. */
+  function clearHistory() {
+    tasks = tasks.filter((t) => t.status === "running");
+    history = [];
+    historyPos = -1;
+    invoke("clear_history").catch(() => {});
+    input?.focus();
   }
 
   async function run(command: string, fromVoice = false) {
@@ -134,6 +201,7 @@
     if (!command) return;
     cancelTimers();
     lastDone = null;
+    followUp = false;
     history.unshift(command);
     historyPos = -1;
     view = "feed";
@@ -164,9 +232,11 @@
         t.ms = r.ms;
         const ok = r.mode === "instant";
         t.status = ok ? "done" : "error";
-        if (fromVoice) say(r.text);
-        if (mode === "bubble") finishInBubble(ok);
-        else if (ok) hideTimer = setTimeout(() => setMode("hidden"), fromVoice ? 2200 : 1500);
+        if (fromVoice) {
+          say(r.text);
+          startFollowUp(ok, r.text);
+        } else if (mode === "bubble") finishInBubble(ok);
+        else if (ok) hideTimer = setTimeout(() => setMode("hidden"), 1500);
       }
     } catch (err) {
       t.result = String(err);
@@ -375,8 +445,8 @@
           scrollDown();
         } else {
           t.result = p.text;
+          if (t.source === "voice") say(p.kind === "final" ? p.text : spokenError(p.text));
           finished(t, p.kind === "final");
-          if (t.source === "voice") say(p.text);
         }
       }),
       listen<Mode>("agya-mode", ({ payload }) => {
@@ -404,6 +474,7 @@
         voice = "listening";
         voiceSince = Date.now();
         lastDone = null;
+        followUp = false;
         cancelTimers();
       }),
       listen<number>("agya-level", ({ payload }) => {
@@ -432,6 +503,7 @@
           return;
         }
         if (t.reason === "ok" && t.text) run(t.text, true);
+        else if (t.source === "followup") endFollowUp(); // nothing more was said
         else if (t.reason === "silence" && t.source !== "wake") {
           tasks.push({ id: nextId++, command: "(voice)", source: "voice", status: "error", kind: "instant", steps: [], result: "I didn't catch that — try again?", startedAt: Date.now(), lastActivity: Date.now(), ms: 0 });
           scrollDown();
@@ -456,7 +528,7 @@
       }
       // A bubble with nothing to show (not working, not listening) goes away.
       const anyRunning = tasks.some((x) => x.status === "running");
-      if (mode === "bubble" && !anyRunning && voice === "idle" && !confirmQ) {
+      if (mode === "bubble" && !anyRunning && voice === "idle" && !confirmQ && !followUp) {
         const doneFor = lastDone ? now - lastDone.at : Infinity;
         if (doneFor > (lastDone?.ok === false ? 10_000 : 6_000) && (!bubbleHover || doneFor > 20_000)) setMode("hidden");
       }
@@ -480,7 +552,13 @@
   <!-- nothing: a hidden window must never leave anything visible behind -->
 {:else if mode === "bubble"}
   <!-- ─────────────── bubble: progress ring in the top-right corner ─────────────── -->
-  <div class="bubble-wrap">
+  {#if note}
+    <div class="bubble-note" class:err={!note.ok} role="status">
+      <span class="note-icon" aria-hidden="true">{note.ok ? "✓" : "!"}</span>
+      <span class="note-text"><b>{note.title}</b>{#if note.sub}<small>{note.sub}</small>{/if}</span>
+    </div>
+  {/if}
+  <div class="bubble-wrap" class:wide={!!note}>
     <button
       class="bubble st-{bubbleState}"
       style="--level: {level}"
@@ -521,6 +599,13 @@
           ><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z" /></svg
         >
       </button>
+      {#if tasks.length && view === "feed"}
+        <button class="icon" onclick={clearHistory} title="Clear history" aria-label="Clear history">
+          <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"
+            ><path fill="currentColor" d="M9 3h6l1 2h4v2H4V5h4l1-2Zm-3 6h12l-.8 11.1A2 2 0 0 1 15.2 22H8.8a2 2 0 0 1-2-1.9L6 9Zm4 2v8h1.5v-8H10Zm2.5 0v8H14v-8h-1.5Z" /></svg
+          >
+        </button>
+      {/if}
       <button class="icon" class:active={view === "settings"} onclick={() => (view === "settings" ? (view = "feed") : openSettings())} title="Settings — choose your AI model" aria-label="Settings">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"
           ><path fill="currentColor" d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-1.7-1L15 3.5h-4l-.4 2.5a7.6 7.6 0 0 0-1.7 1l-2.4-1-2 3.4L6.6 11a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1c.5.4 1.1.7 1.7 1l.4 2.5h4l.4-2.5c.6-.3 1.2-.6 1.7-1l2.4 1 2-3.4-2.1-1.6ZM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z" transform="translate(-1 0)" /></svg
@@ -1185,6 +1270,63 @@
     display: grid;
     place-items: center;
   }
+  /* With a note, the window is 300 px wide (BUBBLE_WIDE in lib.rs) and the circle stays at the right. */
+  .bubble-wrap.wide {
+    left: 228px;
+  }
+  .bubble-note {
+    position: fixed;
+    left: 6px;
+    top: 13px;
+    width: 216px;
+    height: 46px;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 0 12px 0 10px;
+    border-radius: 23px;
+    background: #141414;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+    color: var(--fg);
+    animation: note-in 0.25s ease-out;
+  }
+  .note-icon {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--ok);
+    color: #0d0d0d;
+    font: 800 12px/1 "Inter Variable", sans-serif;
+  }
+  .bubble-note.err .note-icon {
+    background: var(--err);
+  }
+  .note-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .note-text b {
+    font: 600 13.5px/1.15 "Inter Variable", sans-serif;
+    white-space: nowrap;
+  }
+  .note-text small {
+    font: 500 11px/1.2 "Inter Variable", sans-serif;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  @keyframes note-in {
+    from {
+      opacity: 0;
+      transform: translateX(14px);
+    }
+  }
   .bubble {
     --level: 0;
     position: relative;
@@ -1234,6 +1376,13 @@
   }
   .bubble.st-working .ring .arc {
     stroke-dasharray: 28 72;
+  }
+  /* follow-up: a slower circling arc while Agya waits for your next task */
+  .bubble.st-followup .ring {
+    animation: spin 2.2s linear infinite;
+  }
+  .bubble.st-followup .ring .arc {
+    stroke-dasharray: 40 60;
   }
   /* listening: full coral ring that breathes with your voice */
   .bubble.st-listening .ring .arc {

@@ -22,6 +22,17 @@ Works with **any LLM**, local-first with [Ollama](https://ollama.com). Speech re
 While Agya works on a longer task it shrinks into a **bubble** in the top-right corner: a ring spins around the logo,
 turns green with ✓ when done (red with ! on error). Click the bubble to expand it again.
 
+**After a spoken task** the bubble says **"Task completed"** and keeps listening for **6 seconds** (the ring circles
+slowly): just say the next task, no "Hey Agya" needed. Say nothing (or "no thanks") and the bubble goes away. While a
+video or music is playing, the follow-up ignores what it hears, so voices from the speakers never become tasks.
+
+The **trash icon** in the bar clears the history: the list of earlier tasks and the AI's memory of them.
+
+**Free cloud tiers** (e.g. Groq: 8,000 tokens per minute) can run out mid-task. Agya then waits as long as the
+provider asks (the task shows "Usage limit reached: waiting N s") and carries on; if the wait would be longer than
+~2.5 minutes it stops with a clear message. gpt-oss models are asked for low reasoning effort, which uses far fewer
+tokens (a page-reading task on Groq: 39 s with limit waits → 3 s without).
+
 ### Tasks inside apps
 
 Ask for things like "open Notepad and write a shopping list: milk, eggs, bread" or "in Calculator, work out 36 divided
@@ -88,6 +99,7 @@ uv run python -m agya_brain --repl    # chat in the terminal; tool calls are pri
 uv run pytest                           # brain tests
 uv run python scripts/stt_selftest.py   # speech-to-text check without a mic (Windows speaks test phrases)
 uv run python scripts/wake_selftest.py  # "Hey Agya" detection check without a mic
+uv run python scripts/wake_false_triggers.py NEGATIVES_FOLDER  # false "Hey Agya" triggers vs your recordings
 ```
 
 ### Rust tests

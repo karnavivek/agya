@@ -244,6 +244,21 @@ impl Brain {
     }
 
     /// Voice messages: "listen_start", "listen_stop", "listen_cancel", "stop_speaking".
+    /// Send a message to the brain if it's running (never starts it).
+    pub fn send_json(&self, msg: &Value) {
+        if self.stdin.lock().unwrap().is_some() {
+            self.send(msg);
+        }
+    }
+
+    /// Tell the wake-word listener whether the PC's speakers are playing something
+    /// (a video's voices can sound like "Hey Agya"). Never starts the brain.
+    pub fn speakers_playing(&self, playing: bool) {
+        if self.stdin.lock().unwrap().is_some() {
+            self.send(&json!({ "type": "audio_out", "playing": playing }));
+        }
+    }
+
     pub fn voice(self: &Arc<Self>, kind: &str) {
         if self.stdin.lock().unwrap().is_none() {
             self.start();

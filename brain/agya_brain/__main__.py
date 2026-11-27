@@ -175,6 +175,18 @@ def serve() -> None:
             pool.submit(handle_chat, msg)
         elif kind == "cancel":
             agent.cancel(str(msg.get("request_id", "")))
+        elif kind == "follow_up":
+            seconds = float(msg.get("seconds") or 6)
+            if voice is not None:
+                voice.follow_up(seconds)
+            else:
+                bridge.send({"type": "transcript", "text": "", "reason": "timeout", "source": "followup"})
+        elif kind == "clear_history":
+            agent.clear_history()
+            log.info("conversation history cleared")
+        elif kind == "audio_out":
+            if voice is not None:
+                voice.speakers_playing(bool(msg.get("playing")))
         elif kind == "listen_start":
             get_voice().start_listening()
         elif kind == "listen_stop":

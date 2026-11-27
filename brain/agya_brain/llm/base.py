@@ -51,6 +51,36 @@ class LLMError(RuntimeError):
     pass
 
 
+class RateLimited(LLMError):
+    """The provider's per-minute limit is used up; `wait_s` says when to try again."""
+
+    def __init__(self, message: str, wait_s: float) -> None:
+        super().__init__(message)
+        self.wait_s = wait_s
+
+
+def retry_after(headers: Any, body: str) -> float | None:
+    """Seconds to wait before retrying a rate-limited request, from the response.
+
+    Groq/OpenAI send e.g. "retry-after: 24" and/or say "Please try again in 23.33s"
+    ("1m2.5s", "450ms") in the message."""
+    import re
+
+    try:
+        value = headers.get("retry-after") if headers is not None else None
+        if value:
+            return max(0.0, float(value))
+    except (TypeError, ValueError):
+        pass
+    m = re.search(r"try again in\s+((?:\d+(?:\.\d+)?h)?(?:\d+(?:\.\d+)?m(?!s))?(?:\d+(?:\.\d+)?s)?(?:\d+(?:\.\d+)?ms)?)", body or "")
+    if not m or not m.group(1):
+        return None
+    total = 0.0
+    for num, unit in re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", m.group(1)):
+        total += float(num) * {"h": 3600, "m": 60, "s": 1, "ms": 0.001}[unit]
+    return total
+
+
 class LLMProvider(Protocol):
     name: str
     model: str

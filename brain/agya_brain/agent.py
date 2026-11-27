@@ -16,11 +16,12 @@ import json
 import logging
 import re
 import threading
+import time
 from collections import deque
 from typing import Any
 
 from .config import AgentConfig
-from .llm.base import LLMProvider, ToolCall
+from .llm.base import LLMError, LLMProvider, LLMResponse, RateLimited, ToolCall
 from .protocol import ToolRunner
 from .tools import ALL_TOOLS, LOCAL_TOOLS, RUST_TOOL_NAMES, VISION_TOOLS
 
@@ -78,6 +79,9 @@ NUDGE = (
 )
 
 MAX_TOOL_CHARS = 8000
+# Free cloud tiers allow only so many tokens per minute (Groq: 8,000). When the limit is
+# hit we wait as long as the provider says, up to this much in total per task.
+MAX_RATE_WAIT_S = 150
 MAX_PLAN_STEPS = 6
 # Error text the Rust safety gate returns when the user answers No (src-tauri/src/actions.rs).
 USER_DECLINED = "The user said NO"
@@ -137,13 +141,37 @@ class Agent:
         self.cfg = cfg
         self._history: deque[dict[str, Any]] = deque(maxlen=cfg.history_turns * 2)
         self._cancelled: set[str] = set()
+        self._rate_waited = 0.0
         self._lock = threading.Lock()
+
+    def clear_history(self) -> None:
+        """Forget earlier commands and answers (the "clear history" button).
+        No lock: this arrives on the message loop, which a running task needs for its tool results."""
+        self._history.clear()
 
     def cancel(self, request_id: str) -> None:
         self._cancelled.add(request_id)
 
     def _progress(self, request_id: str, text: str) -> None:
         self.runner.send({"type": "progress", "request_id": request_id, "text": text})
+
+    def _chat(self, request_id: str, messages: list[dict[str, Any]], tools: list[Any]) -> LLMResponse:
+        """provider.chat, but a used-up per-minute limit means "wait, then carry on"."""
+        while True:
+            try:
+                return self.provider.chat(messages, tools)
+            except RateLimited as exc:
+                wait = exc.wait_s + 1.0
+                if self._rate_waited + wait > MAX_RATE_WAIT_S:
+                    raise LLMError(f"{exc}. Try again in a minute, or pick a model with a higher limit.") from exc
+                self._rate_waited += wait
+                log.info("rate limited: waiting %.0f s", wait)
+                self._progress(request_id, f"Usage limit reached: waiting {wait:.0f} s, then continuing")
+                end = time.monotonic() + wait
+                while time.monotonic() < end:
+                    if request_id in self._cancelled:
+                        raise LLMError("Stopped.") from exc
+                    time.sleep(0.25)
 
     def _vision(self) -> bool:
         check = getattr(self.provider, "supports_vision", None)
@@ -177,12 +205,13 @@ class Agent:
         if not needs_plan(text):
             return [text]
         self._progress(request_id, "Planning the steps")
-        reply = self.provider.chat([{"role": "system", "content": PLAN_PROMPT}, {"role": "user", "content": request}], [])
+        reply = self._chat(request_id, [{"role": "system", "content": PLAN_PROMPT}, {"role": "user", "content": request}], [])
         steps = parse_plan(reply.content, text)
         log.info("plan: %s", steps)
         return steps
 
     def _run(self, request_id: str, text: str, screen: str) -> str:
+        self._rate_waited = 0.0
         vision = self._vision()
         tools = VISION_TOOLS if vision else ALL_TOOLS
         system = SYSTEM_PROMPT + (VISION_NOTE if vision else "")
@@ -232,7 +261,7 @@ class Agent:
             if budget <= 0:
                 return f"I stopped after {self.cfg.max_steps} steps without finishing. Can you rephrase?", 0, True
             budget -= 1
-            resp = self.provider.chat(messages, tools)
+            resp = self._chat(request_id, messages, tools)
             if not resp.tool_calls:
                 answer = resp.content or "Done."
                 if nudge and nudges < 2 and budget > 0 and _INTENT.search(answer):

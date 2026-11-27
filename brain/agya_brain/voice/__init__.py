@@ -46,13 +46,12 @@ def _chime_wav() -> bytes:
     import io
     import wave
 
+    # One short, soft tone (~0.12 s) that fades out: a simple "I'm listening".
     rate = 22050
-    notes = []
-    for freq in (660.0, 990.0):  # rising fifth
-        t = np.arange(int(rate * 0.09)) / rate
-        envelope = np.minimum(1.0, np.minimum(t, t[::-1]) / 0.012)  # soft attack/release, no clicks
-        notes.append(0.22 * np.sin(2 * np.pi * freq * t) * envelope)
-    pcm = (np.concatenate(notes) * 32767).astype("<i2").tobytes()
+    t = np.arange(int(rate * 0.12)) / rate
+    envelope = np.minimum(1.0, t / 0.008) * np.exp(-t / 0.045)  # quick attack, gentle fade
+    tone = 0.2 * np.sin(2 * np.pi * 880.0 * t) * envelope
+    pcm = (tone * 32767).astype("<i2").tobytes()
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
         w.setnchannels(1)
@@ -97,6 +96,8 @@ class VoiceIO:
         self._lock = threading.Lock()
         self._wake: Any = None
         self._mute_until = 0.0  # ignore the mic while Agya itself is talking
+        self._speakers_on = False  # the PC's speakers are playing something (not Agya)
+        self._speakers_off_at = 0.0
         threading.Thread(target=self._housekeeping, name="voice-housekeeping", daemon=True).start()
 
     @property
@@ -124,12 +125,37 @@ class VoiceIO:
     def wake_paused(self) -> bool:
         return self.recorder.active or time.monotonic() < self._mute_until
 
+    def speakers_playing(self, playing: bool) -> None:
+        """From the Rust core: is the PC playing sound (video, music)?"""
+        now = time.monotonic()
+        if playing and now < self._mute_until + 1.7:
+            return  # that's Agya's own voice or chime (the meter holds for ~1.5 s)
+        if playing != self._speakers_on:
+            self._speakers_on = playing
+            if not playing:
+                self._speakers_off_at = now
+            log.info("speakers %s", "playing: wake word is stricter" if playing else "quiet")
+
+    def speakers_recently(self, within_s: float) -> bool:
+        return self._speakers_on or time.monotonic() - self._speakers_off_at < within_s
+
+    def follow_up(self, seconds: float) -> None:
+        """A spoken task finished: listen `seconds` more for the next one, no "Hey Agya" needed."""
+        if self._wake is None or not self._wake.is_alive():
+            self.follow_up_timeout()  # the mic isn't open (wake word off)
+            return
+        log.info("listening %.0f s for a follow-up task", seconds)
+        self._wake.start_follow_up(seconds)
+
+    def follow_up_timeout(self) -> None:
+        self.out.send({"type": "transcript", "text": "", "reason": "timeout", "source": "followup"})
+
     def wake_detected(self) -> None:
         self.out.send({"type": "wake_detected"})
 
     def chime(self) -> None:
         """A soft two-note "I'm listening" sound (~0.2 s), played without blocking."""
-        self._mute_until = time.monotonic() + 0.35  # don't hear our own chime
+        self._mute_until = time.monotonic() + 0.6  # don't hear our own chime (or its echo)
         threading.Thread(target=_play_chime, daemon=True).start()
 
     def wake_with_command(self, command: str) -> None:

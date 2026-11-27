@@ -62,7 +62,8 @@ class OllamaProvider:
         }
         if tools:
             body["tools"] = [t.as_openai() for t in tools]
-        for attempt in range(2):
+        attempts = 3
+        for attempt in range(attempts):
             try:
                 resp = self._http.post(f"{self.base_url}/api/chat", json=body)
             except httpx.ConnectError as exc:
@@ -70,9 +71,16 @@ class OllamaProvider:
             except httpx.TimeoutException as exc:
                 raise LLMError("Ollama took too long to answer.") from exc
             # Small models now and then write a malformed tool call that Ollama can't parse
-            # ("XML syntax error…"). Sampling again almost always fixes it.
-            if resp.status_code == 500 and attempt == 0 and any(k in resp.text.lower() for k in ("syntax error", "parse", "unexpected")):
-                body["options"] = {**body["options"], "temperature": max(0.6, self.temperature)}
+            # ("XML syntax error…"). Sample again, a bit more freely; the last try also
+            # tells the model what went wrong.
+            malformed = resp.status_code == 500 and any(k in resp.text.lower() for k in ("syntax error", "parse", "unexpected"))
+            if malformed and attempt < attempts - 1:
+                body["options"] = {**body["options"], "temperature": max(0.6 + 0.2 * attempt, self.temperature)}
+                if attempt == attempts - 2:
+                    body["messages"] = [
+                        *body["messages"],
+                        {"role": "user", "content": "Your last tool call was malformed. Call ONE tool with short, plain arguments."},
+                    ]
                 continue
             break
         if resp.status_code == 404:

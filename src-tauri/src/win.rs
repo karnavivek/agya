@@ -8,7 +8,7 @@ use std::process::Command;
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
@@ -384,6 +384,36 @@ fn endpoint_volume() -> Result<IAudioEndpointVolume, String> {
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(|e| e.to_string())?;
         device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).map_err(|e| e.to_string())
+    }
+}
+
+/// Watches how loud the PC's speakers are (what's playing, before the volume knob).
+pub struct OutputMeter {
+    meter: IAudioMeterInformation,
+    volume: IAudioEndpointVolume,
+}
+
+impl OutputMeter {
+    pub fn new() -> Result<Self, String> {
+        com_init();
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(|e| e.to_string())?;
+            let meter = device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
+            let volume = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
+            Ok(Self { meter, volume })
+        }
+    }
+
+    /// Peak level 0.0–1.0 actually reaching the speakers (0 when muted or volume is 0).
+    pub fn level(&self) -> Result<f32, String> {
+        unsafe {
+            let peak = self.meter.GetPeakValue().map_err(|e| e.to_string())?;
+            let muted = self.volume.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let vol = self.volume.GetMasterVolumeLevelScalar().unwrap_or(1.0);
+            Ok(if muted { 0.0 } else { peak * vol })
+        }
     }
 }
 

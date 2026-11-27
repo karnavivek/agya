@@ -17,8 +17,8 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 
 /// At most this many elements are listed (keeps the LLM prompt small).
-const MAX_ELEMENTS: usize = 150;
-const MAX_TEXTS: usize = 40;
+const MAX_ELEMENTS: usize = 100;
+const MAX_TEXTS: usize = 25;
 /// With a search word, at most this many matches are listed.
 const MAX_FOUND: usize = 40;
 

@@ -9,11 +9,14 @@ environment variable holding your key.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import httpx
 
-from .base import LLMError, LLMResponse, ToolCall, ToolSpec, vision_setting
+from .base import LLMError, LLMResponse, RateLimited, ToolCall, ToolSpec, retry_after, vision_setting
+
+log = logging.getLogger("agya.brain")
 
 # Presets whose models generally accept images (others: set "vision": true in config.json).
 _VISION_PRESETS = {"openai", "gemini", "openrouter"}
@@ -35,6 +38,7 @@ class OpenAICompatProvider:
         self.model = model
         v = vision_setting(vision)
         self._vision = v if v is not None else preset in _VISION_PRESETS
+        self._low_effort = True  # ask gpt-oss models for low reasoning effort (see chat)
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -68,14 +72,29 @@ class OpenAICompatProvider:
         }
         if tools:
             body["tools"] = [t.as_openai() for t in tools]
+        if "gpt-oss" in self.model.lower() and self._low_effort:
+            # gpt-oss "thinks" before every answer, and those tokens count towards per-minute
+            # limits (Groq free: 8,000). Low effort is plenty for picking the next tool.
+            body["reasoning_effort"] = "low"
         try:
             resp = self._http.post(f"{self.base_url}/chat/completions", json=body)
+            if resp.status_code == 400 and "reasoning_effort" in body and "reasoning" in resp.text.lower():
+                self._low_effort = False  # this server doesn't take the option: never send it again
+                log.info("%s doesn't accept reasoning_effort; sending requests without it", self.base_url)
+                del body["reasoning_effort"]
+                resp = self._http.post(f"{self.base_url}/chat/completions", json=body)
         except httpx.ConnectError as exc:
             raise LLMError(f"Can't reach {self.base_url}") from exc
         except httpx.TimeoutException as exc:
             raise LLMError("The model took too long to answer.") from exc
         if resp.status_code == 401:
-            raise LLMError("The API key was rejected (401). Check api_key_env in config.json.")
+            raise LLMError("The API key was rejected (401). Check it in Agya's settings.")
+        if resp.status_code == 429:
+            host = self.base_url.split("://")[-1].split("/")[0].removeprefix("api.")
+            wait = retry_after(resp.headers, resp.text)
+            if wait is None:
+                wait = 20.0
+            raise RateLimited(f"{host}'s usage limit for this model is used up for now", wait)
         if resp.status_code >= 400:
             raise LLMError(f"LLM error {resp.status_code}: {resp.text[:300]}")
 

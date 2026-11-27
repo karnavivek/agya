@@ -14,7 +14,7 @@ from typing import Any
 
 import anthropic
 
-from .base import LLMError, LLMResponse, ToolCall, ToolSpec
+from .base import LLMError, LLMResponse, RateLimited, ToolCall, ToolSpec, retry_after
 
 # Suggestions for the model picker (the live list comes from the Models API).
 SUGGESTED_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
@@ -109,7 +109,8 @@ class AnthropicProvider:
         except anthropic.NotFoundError as exc:
             raise LLMError(f"Anthropic doesn't know the model '{self.model}'.") from exc
         except anthropic.RateLimitError as exc:
-            raise LLMError("Anthropic rate limit reached. Try again in a moment.") from exc
+            wait = retry_after(getattr(exc.response, "headers", None), "") or 20.0
+            raise RateLimited("Anthropic's rate limit is reached for now", wait) from exc
         except anthropic.APIStatusError as exc:
             raise LLMError(f"Anthropic error {exc.status_code}: {exc.message}") from exc
         except anthropic.APIConnectionError as exc:

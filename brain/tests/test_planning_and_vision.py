@@ -189,3 +189,82 @@ def test_ollama_retries_a_malformed_tool_call() -> None:
     p._http = httpx.Client(transport=httpx.MockTransport(handler))
     assert p.chat([{"role": "user", "content": "hi"}], []).content == "Done."
     assert len(calls) == 2
+
+
+def test_retry_after_parsing() -> None:
+    from agya_brain.llm.base import retry_after
+
+    groq = 'Rate limit reached ... (TPM): Limit 8000, Used 7674, Requested 3437. Please try again in 23.3325s. Need more tokens?'
+    assert abs(retry_after({}, groq) - 23.3325) < 1e-6
+    assert retry_after({"retry-after": "24"}, groq) == 24.0
+    assert abs(retry_after(None, "Please try again in 1m2.5s.") - 62.5) < 1e-6
+    assert abs(retry_after(None, "Please try again in 450ms.") - 0.45) < 1e-6
+    assert retry_after(None, "something else") is None
+
+
+def test_rate_limit_waits_then_carries_on() -> None:
+    from agya_brain.llm.base import RateLimited
+
+    class Limited(Scripted):
+        def __init__(self, responses):
+            super().__init__(responses)
+            self.limited = 1
+
+        def chat(self, messages, tools):
+            if self.limited:
+                self.limited -= 1
+                raise RateLimited("groq.com's usage limit for this model is used up for now", 0.01)
+            return super().chat(messages, tools)
+
+    provider = Limited([LLMResponse("", [ToolCall("1", "open_app", {"name": "YouTube"})]), LLMResponse("Opened YouTube.")])
+    runner = Runner()
+    assert Agent(provider, runner, CFG).run("r1", "open youtube") == "Opened YouTube."
+    assert any("Usage limit reached: waiting" in m.get("text", "") for m in runner.sent)
+
+
+def test_rate_limit_that_lasts_too_long_gives_a_clear_error() -> None:
+    import pytest
+
+    from agya_brain.llm.base import LLMError, RateLimited
+
+    class Daily(Scripted):
+        def chat(self, messages, tools):
+            raise RateLimited("groq.com's usage limit for this model is used up for now", 3600)
+
+    with pytest.raises(LLMError, match="Try again in a minute, or pick a model with a higher limit"):
+        Agent(Daily([]), Runner(), CFG).run("r1", "open youtube")
+
+
+def test_groq_429_becomes_rate_limited() -> None:
+    import httpx
+    import pytest
+
+    from agya_brain.llm.base import RateLimited
+
+    body = {"error": {"message": "Rate limit reached for model `openai/gpt-oss-20b` ... Please try again in 23.3325s."}}
+    p = OpenAICompatProvider("openai/gpt-oss-20b", "https://api.groq.com/openai/v1", "k", 0.2, 5)
+    p._http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(429, json=body)))
+    with pytest.raises(RateLimited) as e:
+        p.chat([{"role": "user", "content": "hi"}], [])
+    assert abs(e.value.wait_s - 23.3325) < 1e-3 and "groq.com" in str(e.value)
+
+
+def test_gpt_oss_asks_for_low_effort_and_falls_back() -> None:
+    import json as _json
+
+    import httpx
+
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = _json.loads(req.content)
+        seen.append(body.get("reasoning_effort"))
+        if "reasoning_effort" in body:
+            return httpx.Response(400, json={"error": {"message": "unknown parameter: reasoning_effort"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    p = OpenAICompatProvider("openai/gpt-oss-20b", "http://x/v1", None, 0.2, 5)
+    p._http = httpx.Client(transport=httpx.MockTransport(handler))
+    assert p.chat([{"role": "user", "content": "hi"}], []).content == "ok"
+    assert p.chat([{"role": "user", "content": "hi"}], []).content == "ok"
+    assert seen == ["low", None, None]  # tried once, then never again

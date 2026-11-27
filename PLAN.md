@@ -181,6 +181,13 @@ answer → timing) with clear spacing.
   also calls Windows directly, visibility is read from Windows, the hidden state draws nothing, and any idle bubble
   removes itself after 6 s. ✅ Verified on both paths: typed (window enumeration) and "Hey Agya" (user confirmed
   live, 27 Nov 2026).
+- False wake-ups in real use (27 Nov 2026): with the name as a hint, Whisper "heard" "Hey Agya." in ordinary speech
+  from a YouTube video ("How are you doing?", "I'm a little bit nervous…"), and the next phrase then ran as a command.
+  Fix: every wake candidate gets a second reading WITHOUT the hint; it must start with a greeting or something
+  name-like ("Hey, Aga", "Hey edgy", "here I go") and, with an inline command, leave room for the name before it.
+  While the PC's speakers play (Rust reads the Windows audio meter), a greeting alone isn't enough.
+  Measured (scripts/wake_false_triggers.py): real phrases 23/23 kept; the log's false wakes all rejected;
+  speakers playing: synthetic near-misses 10 → 4 of 100, real phrases 17/23 (repeat once over loud music).
 - Still to collect: negative samples in the user's own voice/room (normal talk, TV) to measure false triggers for real.
 
 ## 1. The idea in one paragraph
@@ -359,6 +366,11 @@ Each phase ends with something you can try and approve before we move on.
   row is refused. Clicks must name their target and are refused on a mismatch (small models mix up numbers).
   Ollama's occasional malformed tool call (HTTP 500 "XML syntax error") is retried once.
 - ✅ Browser: "the browser" switches to the open browser or starts the default one; read_window(find=…) searches a page.
+- ✅ Rate limits (user on Groq free, gpt-oss-20b, 8k TPM; ~3.4k tokens per step): 429s are waited out using the
+  provider's retry time (max 150 s per task), errors are never read aloud raw, listings capped at 100 controls,
+  gpt-oss asked for `reasoning_effort: low` (with a fallback if a server rejects it): 39 s → 3 s for the same task.
+- ✅ Follow-up: after a spoken task, "Task completed" note + 6 s of listening for the next task (no wake word);
+  ignored while the speakers play. Start sound is one 0.12 s tone; the chime's echo no longer re-triggers it.
 - Live results (27 Nov 2026, qwen3.5:4b): "open the chats of Instagram" → inbox in 1 step; "show my notifications here"
   on YouTube → correct bell click; "Go to browser, open Salman Khan's page in Wikipedia, into its filmography" → reached
   the filmography (60–95 s); "what is this video about" via screenshot → correct (40 s).
