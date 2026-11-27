@@ -23,8 +23,12 @@ log = logging.getLogger("agya.brain")
 DEFAULTS: dict[str, Any] = {
     "hotkey": "Ctrl+Alt+J",
     "llm": {
-        # "ollama" (local, default) or "openai_compat" (OpenAI, Groq, OpenRouter,
-        # LM Studio, vLLM, Gemini/Anthropic OpenAI-compatible endpoints, ...)
+        # Which entry of the model picker this is (ollama, lmstudio, openai, anthropic,
+        # gemini, groq, openrouter, custom). API keys are kept in Windows Credential
+        # Manager under this name — never in this file.
+        "preset": "ollama",
+        # How to talk to it: "ollama" (native), "anthropic" (official SDK) or
+        # "openai_compat" (OpenAI, Gemini, Groq, OpenRouter, LM Studio, vLLM, ...).
         "provider": "ollama",
         "model": "qwen3.5:4b",
         "base_url": "http://127.0.0.1:11434",
@@ -33,11 +37,17 @@ DEFAULTS: dict[str, Any] = {
         # Thinking makes small models slower; off by default for snappy commands.
         "think": False,
         "timeout_s": 120,
+        # Context window (tokens). Window listings need room; 8192 fits most apps.
+        "num_ctx": 8192,
         # Load the model into memory when Agya starts, so the first command is fast.
         "warmup": True,
+        # Claude only: reasoning effort (low · medium · high · xhigh · max); null = model default.
+        "effort": None,
+        # Let the model look at screenshots: "auto" (if the model supports images), true or false.
+        "vision": "auto",
     },
     "agent": {
-        "max_steps": 6,
+        "max_steps": 15,
         "history_turns": 4,
     },
     "voice": {
@@ -52,6 +62,8 @@ DEFAULTS: dict[str, Any] = {
         "max_record_s": 30,
         # Speak answers out loud when you asked by voice (typed commands stay silent).
         "speak_replies": True,
+        # Always listen for "Hey Agya" / "Hey AG" (keeps the mic open; runs locally).
+        "wake_word": True,
         # Part of a Windows voice name, e.g. "Zira" or "David"; null = system default.
         "tts_voice": None,
         "tts_rate": 1,
@@ -83,6 +95,7 @@ def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
 
 @dataclass
 class LLMConfig:
+    preset: str
     provider: str
     model: str
     base_url: str
@@ -90,11 +103,18 @@ class LLMConfig:
     temperature: float
     think: bool
     timeout_s: float
+    num_ctx: int
     warmup: bool
+    effort: str | None = None
+    vision: bool | str = "auto"
 
     @property
     def api_key(self) -> str | None:
-        return os.environ.get(self.api_key_env) if self.api_key_env else None
+        # The Rust core reads the key from Windows Credential Manager and passes it
+        # to this process as AGYA_API_KEY. api_key_env is an optional override.
+        if self.api_key_env and os.environ.get(self.api_key_env):
+            return os.environ[self.api_key_env]
+        return os.environ.get("AGYA_API_KEY") or None
 
 
 @dataclass
@@ -112,6 +132,7 @@ class VoiceConfig:
     unload_after_s: float
     max_record_s: float
     speak_replies: bool
+    wake_word: bool
     tts_voice: str | None
     tts_rate: int
 
@@ -137,7 +158,7 @@ def load_config(path: Path | None = None) -> Config:
             log.warning("could not write default config %s (%s)", path, exc)
     else:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))  # tolerate a BOM
         except (OSError, json.JSONDecodeError) as exc:
             log.warning("could not read %s (%s); using defaults", path, exc)
     merged = _merge(DEFAULTS, data)

@@ -75,8 +75,42 @@ class Bridge:
             return
         fut.set_result({"ok": bool(msg.get("ok")), "result": msg.get("result"), "error": msg.get("error")})
 
+    def _lines(self) -> Iterator[str]:
+        """Lines from Rust. On Windows (a real pipe) we never sit in a blocking read:
+        a pending synchronous ReadFile on stdin makes native libraries that check the
+        std handles while loading (numpy, pydantic-core…) hang in other threads. So we
+        peek for available bytes and only read what's there."""
+        if sys.platform != "win32" or self._in is not sys.stdin:
+            yield from self._in
+            return
+        import ctypes
+        import msvcrt
+        import os
+        import time
+
+        fd = sys.stdin.fileno()
+        handle = msvcrt.get_osfhandle(fd)
+        if ctypes.windll.kernel32.GetFileType(handle) != 3:  # not a pipe (e.g. a console): plain reads
+            yield from self._in
+            return
+        avail = ctypes.c_ulong(0)
+        buf = b""
+        while True:
+            ok = ctypes.windll.kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None)
+            if not ok:
+                break  # Rust closed the pipe
+            if avail.value == 0:
+                time.sleep(0.02)
+                continue
+            buf += os.read(fd, avail.value)
+            *lines, buf = buf.split(b"\n")
+            for line in lines:
+                yield line.decode("utf-8", errors="replace")
+        if buf:
+            yield buf.decode("utf-8", errors="replace")
+
     def messages(self) -> Iterator[dict[str, Any]]:
-        for raw in self._in:
+        for raw in self._lines():
             raw = raw.strip()
             if not raw:
                 continue

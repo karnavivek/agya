@@ -55,17 +55,19 @@ class Transcriber:
             t0 = time.perf_counter()
             from faster_whisper import WhisperModel
 
+            cached = self.models_dir.exists() and any(self.models_dir.glob(f"models--*faster-whisper-{self.model_name}"))
             self._model = WhisperModel(
                 self.model_name,
                 device=self.device,
                 compute_type=self.compute_type,
                 download_root=str(self.models_dir),
                 cpu_threads=4,  # as fast as all 16 threads for short commands, less memory
+                local_files_only=cached,  # once downloaded, never contact the internet
             )
             log.info("speech model %s loaded in %.1fs", self.model_name, time.perf_counter() - t0)
             self._last_used = time.monotonic()
 
-    def transcribe(self, audio: np.ndarray) -> str:
+    def transcribe(self, audio: np.ndarray, prompt: str | None = PROMPT, hotwords: str | None = None) -> str:
         self.ensure_loaded()
         with self._lock:
             segments, _info = self._model.transcribe(  # type: ignore[union-attr]
@@ -73,7 +75,8 @@ class Transcriber:
                 language=self.language,
                 beam_size=1,
                 vad_filter=True,
-                initial_prompt=PROMPT,
+                initial_prompt=prompt,
+                hotwords=hotwords,
                 condition_on_previous_text=False,
                 without_timestamps=True,
             )

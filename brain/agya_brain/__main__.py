@@ -16,12 +16,13 @@ import argparse  # noqa: E402
 import logging
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from . import __version__
 from .agent import Agent
-from .config import load_config
+from .config import LLMConfig, load_config
 from .llm import LLMError, make_provider
 from .protocol import Bridge
 
@@ -36,11 +37,69 @@ def _warmup(provider: Any) -> None:
         log.warning("warmup failed: %s", exc)
 
 
+class _Unavailable:
+    """Stands in when the chosen model can't be set up (e.g. no API key yet), so the
+    brain still starts and instant commands, voice and settings keep working."""
+
+    def __init__(self, cfg: LLMConfig, reason: str) -> None:
+        self.name, self.model, self.reason = cfg.provider, cfg.model, reason
+
+    def chat(self, messages: Any, tools: Any) -> Any:
+        raise LLMError(self.reason)
+
+    def list_models(self) -> list[str]:
+        raise LLMError(self.reason)
+
+    def warmup(self) -> None:
+        pass
+
+    def supports_vision(self) -> bool:
+        return False
+
+
+def probe(msg: dict[str, Any]) -> dict[str, Any]:
+    """Settings panel: list a provider's models and optionally test one ("Say OK")."""
+    llm = LLMConfig(
+        preset=str(msg.get("preset") or ""),
+        provider=str(msg.get("provider") or "ollama"),
+        model=str(msg.get("model") or ""),
+        base_url=str(msg.get("base_url") or ""),
+        api_key_env=None,
+        temperature=0.2,
+        think=False,
+        timeout_s=30,
+        num_ctx=2048,
+        warmup=False,
+    )
+    provider = make_provider(llm, api_key=msg.get("api_key") or None)
+    out: dict[str, Any] = {}
+    try:
+        out["models"] = provider.list_models()
+    except LLMError as exc:
+        out["models"], out["list_error"] = [], str(exc)
+    if msg.get("test") and llm.model:
+        t0 = time.perf_counter()
+        reply = provider.chat(
+            [{"role": "system", "content": "Reply with exactly: OK"}, {"role": "user", "content": "Are you there?"}], []
+        )
+        out["reply"] = (reply.content or "").strip()[:80]
+        out["ms"] = int((time.perf_counter() - t0) * 1000)
+    elif "list_error" in out:
+        raise LLMError(out["list_error"])
+    return out
+
+
 def serve() -> None:
     # Rust writes UTF-8; make sure we read it that way whatever the console code page is.
     sys.stdin.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
     cfg = load_config()
-    provider = make_provider(cfg.llm)
+    llm_error = ""
+    try:
+        provider: Any = make_provider(cfg.llm)
+    except Exception as exc:  # e.g. a cloud model chosen but no key saved yet
+        llm_error = str(exc)
+        provider = _Unavailable(cfg.llm, llm_error)
+        log.warning("model unavailable: %s", llm_error)
     bridge = Bridge()
     agent = Agent(provider, bridge, cfg.agent)
     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="chat")
@@ -68,13 +127,27 @@ def serve() -> None:
                 download_speech_model(cfg.voice.stt_model)
             except Exception as exc:
                 log.warning("couldn't download speech model %s: %s", cfg.voice.stt_model, exc)
+                return
+        if cfg.voice.wake_word:
+            try:
+                get_voice().start_wake()
+            except Exception as exc:
+                log.warning("wake word unavailable: %s", exc)
+                bridge.send({"type": "voice_error", "message": f"“Hey Agya” is unavailable: {exc}"})
 
     threading.Thread(target=fetch_speech_model, name="stt-download", daemon=True).start()
+
+    def handle_probe(msg: dict[str, Any]) -> None:
+        pid = msg.get("probe_id")
+        try:
+            bridge.send({"type": "probe_result", "probe_id": pid, "ok": True, **probe(msg)})
+        except Exception as exc:  # never log msg: it may contain an API key
+            bridge.send({"type": "probe_result", "probe_id": pid, "ok": False, "error": str(exc)})
 
     def handle_chat(msg: dict[str, Any]) -> None:
         rid = str(msg.get("request_id", ""))
         try:
-            text = agent.run(rid, str(msg.get("text", "")))
+            text = agent.run(rid, str(msg.get("text", "")), str(msg.get("screen") or ""))
             bridge.send({"type": "final", "request_id": rid, "text": text})
         except LLMError as exc:
             bridge.send({"type": "error", "request_id": rid, "message": str(exc)})
@@ -82,7 +155,16 @@ def serve() -> None:
             log.exception("chat failed")
             bridge.send({"type": "error", "request_id": rid, "message": f"Brain error: {exc}"})
 
-    bridge.send({"type": "ready", "version": __version__, "provider": provider.name, "model": provider.model})
+    bridge.send(
+        {
+            "type": "ready",
+            "version": __version__,
+            "provider": cfg.llm.preset or provider.name,
+            "model": provider.model,
+            "error": llm_error,
+            "wake_word": cfg.voice.wake_word,
+        }
+    )
     log.info("ready (%s / %s)", provider.name, provider.model)
 
     for msg in bridge.messages():
@@ -104,6 +186,8 @@ def serve() -> None:
         elif kind == "stop_speaking":
             if voice is not None:
                 voice.stop_speaking()
+        elif kind == "probe":
+            pool.submit(handle_probe, msg)
         elif kind == "ping":
             bridge.send({"type": "pong"})
         elif kind == "shutdown":

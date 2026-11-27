@@ -42,6 +42,40 @@ def download_speech_model(model: str) -> None:
     log.info("speech model %s downloaded", model)
 
 
+def _chime_wav() -> bytes:
+    import io
+    import wave
+
+    rate = 22050
+    notes = []
+    for freq in (660.0, 990.0):  # rising fifth
+        t = np.arange(int(rate * 0.09)) / rate
+        envelope = np.minimum(1.0, np.minimum(t, t[::-1]) / 0.012)  # soft attack/release, no clicks
+        notes.append(0.22 * np.sin(2 * np.pi * freq * t) * envelope)
+    pcm = (np.concatenate(notes) * 32767).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+_CHIME: bytes | None = None
+
+
+def _play_chime() -> None:
+    global _CHIME
+    try:
+        import winsound
+
+        _CHIME = _CHIME or _chime_wav()
+        winsound.PlaySound(_CHIME, winsound.SND_MEMORY)
+    except Exception as exc:  # sound is a nicety; never fail because of it
+        log.debug("chime failed: %s", exc)
+
+
 class VoiceIO:
     def __init__(self, cfg: VoiceConfig, out: Sender, recorder: Any = None, transcriber: Any = None, speaker: Any = None):
         self.cfg = cfg
@@ -61,6 +95,8 @@ class VoiceIO:
         )
         self._speaker = speaker
         self._lock = threading.Lock()
+        self._wake: Any = None
+        self._mute_until = 0.0  # ignore the mic while Agya itself is talking
         threading.Thread(target=self._housekeeping, name="voice-housekeeping", daemon=True).start()
 
     @property
@@ -73,8 +109,43 @@ class VoiceIO:
         # Unload the speech model when it hasn't been used for a while.
         while True:
             time.sleep(30)
-            if not self.recorder.active:
+            if not self.recorder.active and self._wake is None:  # the wake word needs the model loaded
                 self.stt.maybe_unload()
+
+    # -- "Hey Agya" -----------------------------------------------------------------------------
+
+    def start_wake(self) -> None:
+        from .wake import WakeListener
+
+        if self._wake is None:
+            self._wake = WakeListener(self)
+            self._wake.start()
+
+    def wake_paused(self) -> bool:
+        return self.recorder.active or time.monotonic() < self._mute_until
+
+    def wake_detected(self) -> None:
+        self.out.send({"type": "wake_detected"})
+
+    def chime(self) -> None:
+        """A soft two-note "I'm listening" sound (~0.2 s), played without blocking."""
+        self._mute_until = time.monotonic() + 0.35  # don't hear our own chime
+        threading.Thread(target=_play_chime, daemon=True).start()
+
+    def wake_with_command(self, command: str) -> None:
+        self.out.send({"type": "wake_detected"})
+        self.out.send({"type": "transcript", "text": command, "reason": "ok", "source": "wake"})
+
+    def wake_command(self, audio: np.ndarray) -> None:
+        self._transcribe(audio, source="wake")
+
+    def wake_text(self, text: str) -> None:
+        """The command spoken after "Hey Agya", already transcribed."""
+        log.info("heard command %r", text)
+        self.out.send({"type": "transcript", "text": text, "reason": "ok", "source": "wake"})
+
+    def wake_timeout(self) -> None:
+        self.out.send({"type": "transcript", "text": "", "reason": "timeout", "source": "wake"})
 
     # -- listening ----------------------------------------------------------------------------
 
@@ -112,10 +183,12 @@ class VoiceIO:
                 self.recorder.stop()
         self.out.send({"type": "transcript", "text": "", "reason": "cancelled"})
 
-    def _transcribe(self, audio: np.ndarray) -> None:
+    def _transcribe(self, audio: np.ndarray, source: str = "push") -> None:
         seconds = audio.size / SAMPLE_RATE
         if seconds < MIN_AUDIO_S:
-            self.out.send({"type": "transcript", "text": "", "reason": "too_short", "audio_s": round(seconds, 2)})
+            self.out.send(
+                {"type": "transcript", "text": "", "reason": "too_short", "audio_s": round(seconds, 2), "source": source}
+            )
             return
         t0 = time.perf_counter()
         try:
@@ -133,6 +206,7 @@ class VoiceIO:
                 "reason": "ok" if text else "silence",
                 "ms": ms,
                 "audio_s": round(seconds, 2),
+                "source": source,
             }
         )
 
@@ -140,6 +214,8 @@ class VoiceIO:
 
     def speak(self, text: str) -> None:
         if self.cfg.speak_replies:
+            # Don't let the wake word hear Agya's own voice (~13 characters per second).
+            self._mute_until = time.monotonic() + len(text) / 13 + 1.0
             self.speaker.say(text)
 
     def stop_speaking(self) -> None:

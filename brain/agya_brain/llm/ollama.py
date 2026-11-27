@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from .base import LLMError, LLMResponse, ToolCall, ToolSpec
+from .base import LLMError, LLMResponse, ToolCall, ToolSpec, vision_setting
 
 _ids = itertools.count(1)
 
@@ -16,11 +16,22 @@ _ids = itertools.count(1)
 class OllamaProvider:
     name = "ollama"
 
-    def __init__(self, model: str, base_url: str, temperature: float, think: bool, timeout_s: float) -> None:
+    def __init__(
+        self,
+        model: str,
+        base_url: str,
+        temperature: float,
+        think: bool,
+        timeout_s: float,
+        num_ctx: int = 8192,
+        vision: bool | str = "auto",
+    ) -> None:
         self.model = model
+        self._vision = vision_setting(vision)
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         self.think = think
+        self.num_ctx = num_ctx
         self._http = httpx.Client(timeout=httpx.Timeout(timeout_s, connect=3.0))
 
     @staticmethod
@@ -35,7 +46,10 @@ class OllamaProvider:
             return out
         if role == "tool":
             return {"role": "tool", "content": msg["content"], "tool_name": msg.get("name", "")}
-        return {"role": role, "content": msg["content"]}
+        out = {"role": role, "content": msg["content"]}
+        if msg.get("images"):
+            out["images"] = list(msg["images"])
+        return out
 
     def chat(self, messages: list[dict[str, Any]], tools: list[ToolSpec]) -> LLMResponse:
         body: dict[str, Any] = {
@@ -44,16 +58,23 @@ class OllamaProvider:
             "stream": False,
             "think": self.think,
             "keep_alive": "15m",
-            "options": {"temperature": self.temperature},
+            "options": {"temperature": self.temperature, "num_ctx": self.num_ctx},
         }
         if tools:
             body["tools"] = [t.as_openai() for t in tools]
-        try:
-            resp = self._http.post(f"{self.base_url}/api/chat", json=body)
-        except httpx.ConnectError as exc:
-            raise LLMError("Can't reach Ollama. Is it running? (start the Ollama app or run `ollama serve`)") from exc
-        except httpx.TimeoutException as exc:
-            raise LLMError("Ollama took too long to answer.") from exc
+        for attempt in range(2):
+            try:
+                resp = self._http.post(f"{self.base_url}/api/chat", json=body)
+            except httpx.ConnectError as exc:
+                raise LLMError("Can't reach Ollama. Is it running? (start the Ollama app or run `ollama serve`)") from exc
+            except httpx.TimeoutException as exc:
+                raise LLMError("Ollama took too long to answer.") from exc
+            # Small models now and then write a malformed tool call that Ollama can't parse
+            # ("XML syntax error…"). Sampling again almost always fixes it.
+            if resp.status_code == 500 and attempt == 0 and any(k in resp.text.lower() for k in ("syntax error", "parse", "unexpected")):
+                body["options"] = {**body["options"], "temperature": max(0.6, self.temperature)}
+                continue
+            break
         if resp.status_code == 404:
             raise LLMError(f"Ollama doesn't have the model '{self.model}'. Run: ollama pull {self.model}")
         if resp.status_code >= 400:
@@ -71,6 +92,24 @@ class OllamaProvider:
                     args = {}
             calls.append(ToolCall(id=raw.get("id") or f"call_{next(_ids)}", name=fn.get("name", ""), arguments=args))
         return LLMResponse(content=(message.get("content") or "").strip(), tool_calls=calls)
+
+    def list_models(self) -> list[str]:
+        try:
+            resp = self._http.get(f"{self.base_url}/api/tags")
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise LLMError("Can't reach Ollama. Is it running? (start the Ollama app)") from exc
+        return sorted(m["name"] for m in resp.json().get("models", []))
+
+    def supports_vision(self) -> bool:
+        """Ask Ollama once whether this model can see images ("vision" capability)."""
+        if self._vision is None:
+            try:
+                resp = self._http.post(f"{self.base_url}/api/show", json={"model": self.model}, timeout=10)
+                self._vision = "vision" in (resp.json().get("capabilities") or [])
+            except (httpx.HTTPError, ValueError):
+                return False  # ask again next time
+        return self._vision
 
     def warmup(self) -> None:
         # An empty chat request makes Ollama load the model into memory.

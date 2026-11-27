@@ -3,9 +3,15 @@
 //! lives in exactly one place.
 
 use crate::apps::{AppIndex, Launch};
+use crate::confirm;
 use crate::fuzzy::{normalize, score};
+use crate::safety::{self, Verdict};
+use crate::uia;
 use crate::win::{self, Media, WindowInfo};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::Duration;
+use tauri::AppHandle;
 
 /// Result of an action: a short sentence for the user and data for the LLM.
 pub struct Outcome {
@@ -20,6 +26,9 @@ fn done(say: impl Into<String>, data: Value) -> Result<Outcome, String> {
 // ---------------------------------------------------------------- apps
 
 pub fn open_app(apps: &AppIndex, name: &str, min_score: f64) -> Result<Outcome, String> {
+    if is_generic_browser(name) {
+        return open_browser(apps);
+    }
     let entry = apps.best(name, min_score).ok_or_else(|| format!("No installed app matches '{name}'."))?;
     // Already running? Switch to it instead of starting a second copy.
     if let Some(exe) = &entry.exe {
@@ -85,10 +94,63 @@ pub fn close_app(apps: &AppIndex, name: &str) -> Result<Outcome, String> {
 }
 
 pub fn focus_app(apps: &AppIndex, name: &str) -> Result<Outcome, String> {
+    if is_generic_browser(name) {
+        return open_browser(apps);
+    }
     let (wins, label) = matching_windows(apps, name);
     let w = wins.first().ok_or_else(|| format!("{name} isn't running."))?;
     win::focus_window(w);
     done(format!("Switched to {label}"), json!({"window": w.title}))
+}
+
+// ---------------------------------------------------------------- browsers
+
+const BROWSERS: &[&str] = &["chrome", "msedge", "brave", "firefox", "opera", "vivaldi", "arc"];
+
+pub fn is_browser(w: &WindowInfo) -> bool {
+    BROWSERS.contains(&w.exe_stem().to_lowercase().as_str())
+}
+
+/// "the browser", "web browser", "internet"… — not a specific app name.
+fn is_generic_browser(name: &str) -> bool {
+    matches!(
+        normalize(name).trim_start_matches("the ").trim_start_matches("my "),
+        "browser" | "web browser" | "internet" | "default browser" | "internet browser" | "web"
+    )
+}
+
+/// The installed app name of the default browser (from Windows' https handler).
+fn default_browser_name() -> Option<&'static str> {
+    let out = win::hidden_command("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "/v",
+            "ProgId",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    [("chrome", "Google Chrome"), ("msedge", "Microsoft Edge"), ("brave", "Brave"), ("firefox", "Firefox"), ("opera", "Opera"), ("arc", "Arc")]
+        .into_iter()
+        .find(|(id, _)| text.contains(id))
+        .map(|(_, name)| name)
+}
+
+/// Switch to the browser the user already has open (the one they were in, if any),
+/// otherwise start their default browser.
+fn open_browser(apps: &AppIndex) -> Result<Outcome, String> {
+    let target = win::window_info(TARGET.load(Ordering::SeqCst)).filter(is_browser);
+    if let Some(w) = target.or_else(|| win::list_windows().into_iter().find(is_browser)) {
+        win::focus_window(&w);
+        TARGET.store(w.hwnd, Ordering::SeqCst);
+        let label = app_label(apps, &w);
+        return done(format!("Switched to {label}"), json!({"app": label, "window": w.title, "action": "focused"}));
+    }
+    match default_browser_name() {
+        Some(name) if apps.best(name, 0.8).is_some() => open_app(apps, name, 0.8),
+        _ => open_url("https://www.google.com"),
+    }
 }
 
 // ---------------------------------------------------------------- web
@@ -202,12 +264,255 @@ pub fn system_control(action: &str, value: Option<i64>) -> Result<Outcome, Strin
     }
 }
 
+// ---------------------------------------------------------------- desktop agent (Phase 3)
+
+/// The window the user was looking at before opening the bar ("this window").
+pub static TARGET: AtomicIsize = AtomicIsize::new(0);
+
+fn app_label(apps: &AppIndex, w: &WindowInfo) -> String {
+    apps.name_for_exe(&w.exe).unwrap_or_else(|| w.exe_stem())
+}
+
+fn is_own(w: &WindowInfo) -> bool {
+    std::env::current_exe().is_ok_and(|me| me == w.exe)
+}
+
+/// The app window the user is looking at: the one they were in before Agya, else the
+/// foreground window, else the topmost visible window (Windows sometimes reports no
+/// foreground window, e.g. right after Agya starts).
+pub fn front_window() -> Option<WindowInfo> {
+    [TARGET.load(Ordering::SeqCst), win::foreground_window()]
+        .into_iter()
+        .filter_map(win::window_info)
+        .find(|w| !is_own(w) && !w.title.trim().is_empty())
+        .or_else(|| win::list_windows().into_iter().find(|w| !is_own(w) && !win::is_minimized(w.hwnd)))
+}
+
+/// The window to work in: the named app's window (waiting up to ~6 s for it to
+/// appear after open_app), else the window the user was in before Agya.
+fn resolve_window(apps: &AppIndex, app_name: &str) -> Result<WindowInfo, String> {
+    if !app_name.trim().is_empty() {
+        for _ in 0..30 {
+            if let Some(w) = matching_windows(apps, app_name).0.into_iter().next() {
+                return Ok(w);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        return Err(format!("No open window for '{app_name}'. Open it first with open_app."));
+    }
+    front_window().ok_or_else(|| "No app window to work in. Say which app.".to_string())
+}
+
+fn read_window(apps: &AppIndex, app_name: &str, find: &str) -> Result<Value, String> {
+    let w = resolve_window(apps, app_name)?;
+    TARGET.store(w.hwnd, Ordering::SeqCst);
+    let (hwnd, title, label) = (w.hwnd, w.title.clone(), app_label(apps, &w));
+    let find = find.to_string();
+    let text = uia::with(move |s| s.snapshot(hwnd, &title, &label, Some(&find)))?;
+    Ok(json!({ "text": text }))
+}
+
+/// read_window plus a screenshot with the same numbers drawn on it (for models that
+/// can see images). The window is brought to the front so the picture is accurate.
+fn look_at_screen(apps: &AppIndex, app_name: &str) -> Result<Value, String> {
+    let w = resolve_window(apps, app_name)?;
+    TARGET.store(w.hwnd, Ordering::SeqCst);
+    win::focus_window(&w);
+    std::thread::sleep(Duration::from_millis(250));
+    let (hwnd, title, label) = (w.hwnd, w.title.clone(), app_label(apps, &w));
+    let (text, marks) = uia::with(move |s| {
+        let text = s.snapshot(hwnd, &title, &label, None)?;
+        Ok((text, s.marks()))
+    })?;
+    let shot = crate::screen::capture(w.hwnd, &marks)?;
+    Ok(json!({
+        "text": format!("Screenshot attached ({}x{}). The coral numbers on it are the element numbers below.\n{text}", shot.width, shot.height),
+        "image_png": crate::screen::base64(&shot.png),
+    }))
+}
+
+/// One line about what the user is looking at right now, sent with every command so
+/// "open the chats" or "click the first link" can be understood.
+pub fn screen_context(apps: &AppIndex) -> String {
+    let Some(w) = front_window() else {
+        return String::new();
+    };
+    let mut line = format!("{} is in front, window title \"{}\"", app_label(apps, &w), w.title.trim());
+    if is_browser(&w) {
+        let h = w.hwnd;
+        if let Ok(Some(url)) = uia::with(move |s| Ok(s.browser_url(h))) {
+            line.push_str(&format!(", web address {url}"));
+        }
+    }
+    line
+}
+
+/// Bring the snapshot's window to the front before sending input to it.
+fn focus_snapshot_window() -> Result<WindowInfo, String> {
+    let hwnd = uia::with(|s| Ok(s.hwnd))?;
+    let hwnd = if hwnd != 0 { hwnd } else { TARGET.load(Ordering::SeqCst) };
+    let w = win::window_info(hwnd).ok_or("That window was closed. Call read_window again.")?;
+    win::focus_window(&w);
+    std::thread::sleep(Duration::from_millis(120));
+    Ok(w)
+}
+
+fn gate(app: &AppHandle, verdict: Verdict) -> Result<(), String> {
+    match verdict {
+        Verdict::Allow => Ok(()),
+        Verdict::Block(reason) => Err(reason),
+        Verdict::Ask(question) => {
+            if confirm::ask(app, &question) {
+                Ok(())
+            } else {
+                Err("The user said NO. Do not do this; tell them you stopped.".into())
+            }
+        }
+    }
+}
+
+/// Does the label the model gave match the element's real name? Small models often
+/// mix up numbers in a long listing; this catches "click 60" meant for "Notifications".
+pub fn label_matches(said: &str, actual: &str) -> bool {
+    let (a, b) = (normalize(said), normalize(actual));
+    if a.is_empty() {
+        return true; // no label given: nothing to check
+    }
+    // An unnamed element (e.g. a text box) can't be checked.
+    b.is_empty() || b.contains(&a) || a.contains(&b) || score(&a, &b) >= 0.75
+}
+
+fn click(app: &AppHandle, id: usize, said: &str) -> Result<Value, String> {
+    let (info, hwnd) = uia::with(move |s| Ok((s.info(id)?, s.hwnd)))?;
+    if !label_matches(said, &info.name) {
+        return Err(format!(
+            "Element {id} is {} \"{}\", not \"{said}\". Nothing was clicked. Find the right number in the latest \
+             listing, or call read_window(find=\"{said}\").",
+            info.kind, info.name
+        ));
+    }
+    let title = win::window_info(hwnd).map(|w| w.title).unwrap_or_default();
+    gate(app, safety::check_click(&info, &title))?;
+    focus_snapshot_window()?;
+    let what = uia::with(move |s| s.click(id))?;
+    std::thread::sleep(Duration::from_millis(500)); // let the app react
+    after_action(&what)
+}
+
+/// After a click or key press, re-read the window so the model sees the result right
+/// away (small models often forget to check). Numbers in the new listing replace the old.
+fn after_action(what: &str) -> Result<Value, String> {
+    let hwnd = uia::with(|s| Ok(s.hwnd))?;
+    let Some(w) = win::window_info(hwnd).or_else(|| win::window_info(win::foreground_window())).filter(|w| !is_own(w))
+    else {
+        return Ok(json!({ "text": format!("Done: {what}. (The window closed.)") }));
+    };
+    TARGET.store(w.hwnd, Ordering::SeqCst);
+    let (h, title, label) = (w.hwnd, w.title.clone(), w.exe_stem());
+    let listing = uia::with(move |s| s.snapshot(h, &title, &label, None))?;
+    Ok(json!({ "text": format!("Done: {what}. The window now looks like this (new numbers):\n{listing}") }))
+}
+
+fn type_into(app: &AppHandle, apps: &AppIndex, id: Option<usize>, text: &str) -> Result<Value, String> {
+    if text.is_empty() {
+        return Err("type_text needs some text".into());
+    }
+    // Small models often send an escaped "\n" (backslash + n) instead of a real line break.
+    let text = &text.replace("\\n", "\n").replace("\\t", "\t");
+    // Only focus the element if it's something you can type into. Models sometimes pick
+    // a tab or label; then we type into whatever text field the window already focuses.
+    let info = match id {
+        Some(id) => Some(uia::with(move |s| s.info(id))?),
+        None => None,
+    };
+    let target_el = id.filter(|_| info.as_ref().is_some_and(|i| matches!(i.kind, "Edit" | "Document" | "ComboBox")));
+    let note = match (&info, target_el) {
+        (Some(i), None) => format!("Element {} is a {}, not a text field, so I typed into the window's text field. ", id.unwrap_or(0), i.kind),
+        _ => String::new(),
+    };
+    let hwnd = uia::with(|s| Ok(s.hwnd))?;
+    let w = win::window_info(if hwnd != 0 { hwnd } else { TARGET.load(Ordering::SeqCst) });
+    let (title, label) = w.as_ref().map(|w| (w.title.clone(), app_label(apps, w))).unwrap_or_default();
+
+    let focus_target = || -> Result<(), String> {
+        focus_snapshot_window()?;
+        if let Some(id) = target_el {
+            uia::with(move |s| s.focus(id))?;
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        Ok(())
+    };
+    focus_target()?;
+
+    // Judge safety by what ACTUALLY has focus, not by the number the model gave.
+    let (kind, is_password, before) = uia::with(|s| Ok(s.focused()))?.unwrap_or(("", false, String::new()));
+    let focused = ItemInfoLite { kind, is_password };
+    let verdict = safety::check_type(
+        Some(&focused.as_info()),
+        text,
+        &title,
+        &label,
+        kind == "Document" && !before.trim().is_empty(),
+    );
+    if !matches!(verdict, Verdict::Allow) {
+        gate(app, verdict)?; // may show the bar (which takes focus) …
+        focus_target()?; // … so put the focus back before typing
+    }
+    win::type_text(text);
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Verify: did the text actually land?
+    let after = uia::with(|s| Ok(s.focused()))?.map(|f| f.2).unwrap_or_default();
+    let first_line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or(text).trim();
+    let landed = !after.is_empty() && after.replace('\r', "\n").contains(first_line);
+    let can_check = matches!(kind, "Edit" | "Document" | "ComboBox");
+    Ok(json!({
+        "typed_characters": text.chars().count(),
+        "verified": if can_check { Value::from(landed) } else { Value::from("unknown (not a text field)") },
+        "note": if can_check && !landed {
+            format!("{note}WARNING: the text does not appear in the focused field. Check with read_window before claiming success.")
+        } else { note },
+    }))
+}
+
+/// Minimal description of the focused element for the safety gate.
+struct ItemInfoLite {
+    kind: &'static str,
+    is_password: bool,
+}
+
+impl ItemInfoLite {
+    fn as_info(&self) -> uia::ItemInfo {
+        uia::ItemInfo { kind: self.kind, name: String::new(), automation_id: String::new(), is_password: self.is_password }
+    }
+}
+
+fn press_keys(app: &AppHandle, apps: &AppIndex, keys: &str) -> Result<Value, String> {
+    let hwnd = uia::with(|s| Ok(s.hwnd))?;
+    let w = win::window_info(if hwnd != 0 { hwnd } else { TARGET.load(Ordering::SeqCst) });
+    let (title, label) = w.as_ref().map(|w| (w.title.clone(), app_label(apps, w))).unwrap_or_default();
+    gate(app, safety::check_keys(keys, &title, &label))?;
+    focus_snapshot_window()?;
+    win::press_combo(keys)?;
+    std::thread::sleep(Duration::from_millis(500));
+    after_action(&format!("pressed {keys}"))
+}
+
 // ---------------------------------------------------------------- tool calls from the brain
 
 /// Run a tool the LLM asked for. Returns JSON data for the LLM.
-pub fn run_tool(apps: &AppIndex, name: &str, args: &Value) -> Result<Value, String> {
+pub fn run_tool(app: &AppHandle, apps: &AppIndex, name: &str, args: &Value) -> Result<Value, String> {
     crate::win::com_init();
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let element = || args.get("element").and_then(Value::as_u64).map(|n| n as usize);
+    match name {
+        "read_window" => return read_window(apps, &s("app"), &s("find")),
+        "look_at_screen" => return look_at_screen(apps, &s("app")),
+        "click" => return click(app, element().ok_or("click needs an element number")?, &s("name")),
+        "type_text" => return type_into(app, apps, element(), &s("text")),
+        "press_keys" => return press_keys(app, apps, &s("keys")),
+        _ => {}
+    }
     let out = match name {
         "find_apps" => {
             let names: Vec<String> = apps.search(&s("query"), 6).into_iter().map(|(e, _)| e.name).collect();

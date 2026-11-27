@@ -1,6 +1,6 @@
 # Agya — Plan (Windows first)
 
-> Status: **Phases 0–2 built (27 Nov 2026): typed commands + push-to-talk voice.** Renamed Jarvis → **Agya** with the new logo. Results in 0.1 and 0.2. Real-voice push-to-talk confirmed working. Next: Phase 3 (desktop agent).
+> Status: **Phases 0–2 done; Phase 3 (desktop agent) built and partly reliable; "Hey Agya" wake word, progress bubble, model picker and new look added (27 Nov 2026).** Results in 0.1–0.4. Main limit: the small local model's reasoning — now easy to swap for any local or cloud model in Settings.
 > Scope: Windows 10/11 first. Mac and phone come after Windows works (notes at the end).
 > Research date: 27 Nov 2026.
 
@@ -78,6 +78,110 @@ How it works: **tap** Ctrl+Alt+J → bar opens for typing. **Hold** it (>250 ms)
 - The "Hey Agya" wake word (later phase) needs a custom-trained model — there's no ready-made one.
 
 ---
+
+### 0.3 Phase 3 results — desktop agent (27 Nov 2026)
+
+How it works: the LLM calls `read_window` and gets the window's controls as numbered text (Windows UI Automation —
+no screenshots), e.g. `[1] Document "Text editor"`, `[47] Button "Seven"`. It then calls `click(n)`,
+`type_text(text, n)` or `press_keys("ctrl+s")`. After a click or key press Agya re-reads the window automatically, so
+the model sees the result.
+
+**Safety gate (in Rust code, not the prompt):**
+- Asks Yes/No before: clicking buttons named Send / Delete / Buy / Pay / Submit / Post / Install / Sign out…;
+  Shift+Delete, Ctrl+Enter; Enter in chat apps (WhatsApp, Teams, Slack…); typing into a document that already has text.
+- Blocks: typing into password fields (checked on what *actually* has focus), Ctrl+Alt+Delete.
+- Answer by clicking, pressing Y / N (Enter is deliberately not "yes"), or saying "yes"/"no" with push-to-talk.
+- If you say No, the task stops and Agya replies "Okay, I didn't do that. Nothing was changed." — decided in code.
+
+| Test (local `qwen3.5:4b`) | Result |
+|---|---|
+| Window reading speed | Notepad / Calculator: 70–160 ms, 25–60 numbered controls |
+| "open Notepad and write a shopping list: milk, eggs, bread" | ✅ after fixes (text typed exactly) · ~20 s |
+| "in Calculator, calculate 125 times 8 and tell me the result" | ❌ first try (model typed "125" then ".8") · ✅ after a prompt hint (typed `125*8=`, read "1,000") · ~40 s |
+| "in Notepad, add butter to the shopping list" | ⚠️ wrote a new list in a *different*, empty Notepad window — many test windows were open, "Notepad" was ambiguous |
+| "add cheese to the list in this window" → answer **No** | ✅ asked first, nothing typed. (Model then claimed it had added it → now overridden in code.) |
+| Same → answer **Yes** | ✅ typed into the right document, even though the model pointed at the tab instead of the text area |
+| Tests | Python 15/15 · Rust 6/6 (+3 hands-on probes) |
+
+**Bugs found and fixed while testing**
+- Typing garbled text in Windows 11 Notepad ("milk" → "kkkk"): Unicode key injection is read late by modern apps. Now
+  types real key presses (like a keyboard / AutoHotkey); Unicode only for characters with no key.
+- Model sent `\n` as backslash-n → converted to real line breaks.
+- Model typed into a tab instead of the text area → text went nowhere and the model claimed success. Now: non-text
+  elements are ignored for focus, and every `type_text` reports whether the text really landed (`verified`).
+- The "has text?" safety check looked at the element the model named, not the focused one → now checks the focused field.
+- PowerShell-written config with a BOM made Python ignore all settings → reader accepts BOMs.
+
+**Known limits / next**
+- The 4B local model is the weak link: it misreads tasks, skips the "check your work" step, and sometimes claims success.
+  Roughly 3 of 5 runs fully right. A stronger model (local 8B+ if it fits, or a cloud model via `openai_compat`) should
+  improve this a lot — the tools themselves worked every time.
+- ~20–50 s per multi-step task with the local model (2–9 s per step).
+- The bar hides while Agya works in another app, so typed tasks finish out of sight (voice tasks are spoken). Next:
+  show progress without stealing focus.
+- Ambiguity with several windows of the same app: Agya picks the front-most. Next: prefer the window the user last used.
+- Vision fallback (screenshots for apps without UI Automation) not built yet.
+
+### 0.4 Wake word, bubble, model picker, new look (27 Nov 2026)
+
+**"Hey Agya" / "Hey AG" (hands-free).** No ready-made wake-word model exists for "Agya", so: a loudness detector
+cuts out spoken phrases, and only those go to the local Whisper model, which checks for "Hey Agya / Hey AG / OK Agya"
+(and common mis-hearings like "Agia", "A.G."). "Hey Agya, open Calculator" runs at once; "Hey Agya" … pause … waits
+6 s for the command. Agya ignores the mic while it's speaking. On by default, switch in Settings.
+- Self-test (`brain/scripts/wake_selftest.py`, Windows voice): **7/7** — 5 wake phrases detected, 0 false triggers on
+  "Hey, can you pass the salt" / "agenda". The spelling hint "Agya, AG." beat "Hey Agya." (6/7) and no hint (5/7).
+- Cost: brain ~164 MB, ~1.3 % of one CPU core while idle and listening. The mic stays open (Windows shows the mic icon).
+- ⚠️ Not yet verified with a real voice.
+
+**Bubble.** When a task needs the AI, the bar shrinks after ~1 s into a round bubble in the top-right (your logo inside)
+with a coral ring spinning around it; a step counter shows progress; hover for the current step. Green ring + ✓ when
+done (hides after 3.5 s), red ring + ! on error. Click it to expand back to the bar. It never takes keyboard focus, so
+Agya keeps working in other apps. "Hey Agya" opens the bubble (not the bar).
+
+**Model picker (gear icon).** Ollama · LM Studio · Anthropic (official SDK; suggests `claude-opus-5-5`,
+`claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`) · OpenAI · Google Gemini · Groq · OpenRouter · Custom
+(any OpenAI-compatible server). "Load list" fetches the provider's models; "Test" asks the model to reply "OK" and times
+it; "Save & use" restarts the brain on the new model. **API keys go into Windows Credential Manager**, never into
+files; the Rust core hands the key to the brain process at start. Claude runs with server-side refusal fallbacks enabled.
+
+**Look.** Inter (bundled, works offline), brand colours, each task as its own block (command → steps timeline →
+answer → timing) with clear spacing.
+
+**Bugs found and fixed this round**
+- The wake listener silently never started: on Windows, a background thread loading native libraries (numpy) hangs
+  while the main thread blocks reading the stdin pipe. Fixed at the root: the brain now peeks the pipe and never blocks
+  in a read (≤20 ms latency). This also prevented the same hang for the Claude provider.
+- Clicking buttons that open a dropdown made the bar hide (WebView2 popups take focus). Now the bar re-checks 200 ms
+  later and ignores focus moving to its own popups.
+- Earlier PowerShell edits had corrupted "—", "·", "…" in three files (and added BOMs) → repaired; no more such edits.
+- If the brain crashes, it now restarts itself within 2 s (so "Hey Agya" keeps listening).
+- The speech model no longer contacts the internet once downloaded.
+
+**Follow-ups after the first real-voice test (27 Nov 2026)**
+- "Hey Agya" fired, but the command after it was lost → 1.0 s pause allowed after the name, the clip is re-read
+  without the name hint if only the name came back, a soft chime signals "waiting for your command", 8 s to say it.
+- Bubble: smaller (58 px circle in a 72 px window), moved further from the right edge. It looked cut off because
+  WebView2 lays the page out wider than such a tiny window, so "centred" content sat off the window's right edge →
+  the bubble is now pinned in a fixed 72×72 box.
+- Stuck-bubble cases found and fixed: brain crash/restart mid-task (tasks now end with an error → red ring), lost
+  listening/transcribing state (reset), a hover that never "ended" (blocked auto-hide), and a watchdog (no sign of life
+  for 3 min → task stopped). Verified live by killing the brain mid-task: red ring, then hides after ~8 s.
+- `brain/scripts/test_recordings.py`: shows what Whisper hears for real recordings of the user's voice (mp3/m4a/wav;
+  long files are split into phrases) and compares spelling hints. Recordings go in `brain/voice_samples/` (git-ignored).
+- **Tuned on the user's real recordings** (2 files, 23 phrases of "Hey Agya" / "Hey AG"): the old hint "Agya, AG."
+  scored only **5/23** (it heard "Hey, Aga." and dropped "Hey"). New hint **"Hey Agya. Hey AG." → 23/23**, with
+  **0 false triggers** on 10 everyday / near-miss sentences ("agency", "Hey guys", "Hey Siri"…) and 4 noise clips
+  (`scripts/compare_wake_hints.py`). Lesson: the synthetic Windows voice picked the wrong hint; real voices decide.
+  Also: "Aga" accepted as a spelling, repeated names ("Hey AG. Hey AG. open X") stripped, and the Rust router ignores
+  "Hey AG/Agy/Aga" at the start of typed/push-to-talk commands. Mic level of this user's voice: ~0.006–0.014, so the
+  speech detector's floor was lowered from 0.008 to 0.005.
+- ✅ Confirmed working live with the user's voice after this tuning (27 Nov 2026).
+- Bug: after "Hey Agya" an empty dark square stayed in the top-right. The bubble is shown with a direct Win32 call
+  (so it doesn't steal focus); Tauri didn't know, thought the window was hidden, and skipped its own hide. Now hiding
+  also calls Windows directly, visibility is read from Windows, the hidden state draws nothing, and any idle bubble
+  removes itself after 6 s. ✅ Verified on both paths: typed (window enumeration) and "Hey Agya" (user confirmed
+  live, 27 Nov 2026).
+- Still to collect: negative samples in the user's own voice/room (normal talk, TV) to measure false triggers for real.
 
 ## 1. The idea in one paragraph
 
@@ -239,13 +343,26 @@ Each phase ends with something you can try and approve before we move on.
 ### Phase 2 — Voice
 - ✅ Push-to-talk (hold hotkey) → VAD → local speech-to-text (faster-whisper). Cloud speech-to-text option still to add.
 - ✅ Spoken replies with Windows voices; pressing the hotkey again interrupts them.
-- ⏳ Then the "Hey Agya" wake word (off by default, toggle in settings) — needs a custom-trained wake-word model.
+- ✅ "Hey Agya" / "Hey AG" wake word (on by default, toggle in Settings) — loudness gate + local Whisper; a custom
+  wake-word model (openWakeWord) could cut CPU/RAM further later.
 - **Done when:** you can say "Hey Agya, open Claude" from across the desk and it works; idle CPU stays low.
 
 ### Phase 3 — Desktop agent (multi-step tasks)
-- UI Automation reader: list windows, get a window's controls as compact text, click/type into elements by ID.
-- Agent loop: plan → act → check → repeat, with step limits, timeouts, safety gate and kill switch.
-- Tier 3 vision fallback (active window only, downscaled) for vision-capable models.
+- ✅ UI Automation reader: list windows, get a window's controls as compact text, click/type into elements by ID.
+- ✅ Agent loop: plan → act → check → repeat, with step limits (15), safety gate with Yes/No, Esc to stop.
+- ✅ Tier 3 vision: `look_at_screen` captures the window (downscaled to 1024 px) with the read_window numbers drawn on
+  it ("set-of-marks"). Offered only to models that read images (Ollama asks the model's capabilities). ~40 s locally.
+- ✅ Screen awareness: every command carries the app in front, its title and the browser's address (UIA address bar),
+  falling back to the top visible window when Windows reports no foreground window.
+- ✅ Multi-step commands: requests with several parts are split into steps by one short LLM call, then fed one step at
+  a time. "I'll do X" answers without a tool call are pushed back (at most twice). The same action a third time in a
+  row is refused. Clicks must name their target and are refused on a mismatch (small models mix up numbers).
+  Ollama's occasional malformed tool call (HTTP 500 "XML syntax error") is retried once.
+- ✅ Browser: "the browser" switches to the open browser or starts the default one; read_window(find=…) searches a page.
+- Live results (27 Nov 2026, qwen3.5:4b): "open the chats of Instagram" → inbox in 1 step; "show my notifications here"
+  on YouTube → correct bell click; "Go to browser, open Salman Khan's page in Wikipedia, into its filmography" → reached
+  the filmography (60–95 s); "what is this video about" via screenshot → correct (40 s).
+- ⏳ Reliability: measure a fixed task list across models; show progress while working.
 - **Done when:** tasks like "open Notepad and write a shopping list: milk, eggs, bread" or "in Spotify, play my liked songs" work reliably (we'll keep a test list and measure success rate).
 
 ### Phase 4 — Hands-free research & analysis

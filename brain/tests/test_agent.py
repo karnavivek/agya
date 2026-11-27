@@ -61,7 +61,31 @@ def test_tool_call_then_answer() -> None:
     assert runner.sent[0] == {"type": "progress", "request_id": "r1", "text": "Opening Notepad"}
     # the tool result was given back to the model
     last = provider.seen[1][-1]
-    assert last["role"] == "tool" and json.loads(last["content"])["ok"] is True
+    assert last["role"] == "tool" and json.loads(last["content"]) == {"opened": "Notepad"}
+
+
+def test_window_listing_is_plain_text_and_old_ones_are_pruned() -> None:
+    listing = {"ok": True, "result": {"text": 'Window "Untitled - Notepad"\n[1] Document "Text editor"'}}
+
+    class Runner(RecordingRunner):
+        def call_tool(self, request_id, name, args, timeout=30.0):
+            self.calls.append((name, args))
+            return listing if name == "read_window" else {"ok": False, "error": "no such element"}
+
+    provider = ScriptedProvider(
+        [
+            LLMResponse("", [ToolCall("1", "read_window", {"app": "Notepad"})]),
+            LLMResponse("", [ToolCall("2", "click", {"element": 9})]),
+            LLMResponse("", [ToolCall("3", "read_window", {"app": "Notepad"})]),
+            LLMResponse("Done."),
+        ]
+    )
+    Agent(provider, Runner(), CFG).run("r1", "open notepad and look")
+    final = provider.seen[-1]
+    tool_msgs = [m for m in final if m["role"] == "tool"]
+    assert tool_msgs[0]["content"].startswith("(older window listing removed")
+    assert tool_msgs[1]["content"] == "ERROR: no such element"
+    assert tool_msgs[2]["content"].startswith('Window "Untitled - Notepad"\n[1]')
 
 
 def test_local_tool_runs_in_python() -> None:
@@ -71,6 +95,24 @@ def test_local_tool_runs_in_python() -> None:
     runner = RecordingRunner()
     assert Agent(provider, runner, CFG).run("r1", "what day is it") == "It's Friday."
     assert runner.calls == []  # never went to Rust
+
+
+def test_user_declining_stops_the_task() -> None:
+    class Runner(RecordingRunner):
+        def call_tool(self, request_id, name, args, timeout=30.0):
+            self.calls.append((name, args))
+            return {"ok": False, "error": "The user said NO. Do not do this; tell them you stopped."}
+
+    provider = ScriptedProvider(
+        [
+            LLMResponse("", [ToolCall("1", "click", {"element": 4})]),
+            LLMResponse("I sent the message!"),  # what a confused model might say
+        ]
+    )
+    runner = Runner()
+    answer = Agent(provider, runner, CFG).run("r1", "send it")
+    assert answer == "Okay, I didn't do that. Nothing was changed."
+    assert len(provider.seen) == 1  # the model wasn't asked again
 
 
 def test_step_limit() -> None:
@@ -126,4 +168,12 @@ def test_config_defaults_and_merge(tmp_path) -> None:
     cfg = load_config(p)
     assert cfg.llm.model == "llama3.2:3b"
     assert cfg.llm.provider == "ollama"  # default kept
-    assert cfg.agent.max_steps == 6
+    assert cfg.agent.max_steps == 15
+    assert cfg.llm.num_ctx == 8192
+
+
+def test_config_with_bom(tmp_path) -> None:
+    # Files saved by Windows PowerShell 5 start with a UTF-8 BOM.
+    p = tmp_path / "config.json"
+    p.write_text(json.dumps({"llm": {"model": "x"}}), encoding="utf-8-sig")
+    assert load_config(p).llm.model == "x"

@@ -11,20 +11,24 @@ macro_rules! log {
 mod actions;
 mod apps;
 mod brain;
+mod confirm;
 mod fuzzy;
 mod router;
+mod safety;
+mod screen;
+mod settings;
+mod uia;
 mod win;
 
 use apps::AppIndex;
 use brain::Brain;
 use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 const DEFAULT_HOTKEY: &str = "Ctrl+Alt+J";
@@ -35,34 +39,79 @@ struct AppState {
     hotkey: String,
 }
 
-fn data_dir() -> PathBuf {
-    let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
-    base.join("Agya")
-}
-
 /// The hotkey from %APPDATA%\Agya\config.json (shared with the Python brain).
 fn configured_hotkey() -> String {
-    std::fs::read(data_dir().join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v["hotkey"].as_str().map(str::to_string))
-        .unwrap_or_else(|| DEFAULT_HOTKEY.to_string())
+    settings::read_config()["hotkey"].as_str().map(str::to_string).unwrap_or_else(|| DEFAULT_HOTKEY.to_string())
 }
 
 // ---------------------------------------------------------------- command bar window
+//
+// One window, three modes:
+//   hidden · bar (the full command bar, top-centre, focused)
+//   bubble (a small circle in the top-right showing progress; never steals focus)
 
-fn show_bar(app: &AppHandle) {
+const BAR_W: f64 = 680.0;
+const BAR_H: f64 = 460.0;
+const BUBBLE: f64 = 72.0;
+const MODE_HIDDEN: u8 = 0;
+const MODE_BAR: u8 = 1;
+const MODE_BUBBLE: u8 = 2;
+static MODE: AtomicU8 = AtomicU8::new(MODE_HIDDEN);
+
+/// Remember which window the user was in, so "this window" / "here" means that one.
+fn remember_target() {
+    actions::TARGET.store(0, Ordering::SeqCst);
+    if let Some(w) = actions::front_window() {
+        actions::TARGET.store(w.hwnd, Ordering::SeqCst);
+    }
+}
+
+fn monitor_of(w: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
+    w.current_monitor().ok().flatten().or_else(|| w.primary_monitor().ok().flatten())
+}
+
+pub(crate) fn show_bar(app: &AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
-    // Top-centre of the monitor the bar is on.
-    if let (Ok(Some(monitor)), Ok(size)) = (w.current_monitor(), w.outer_size()) {
-        let (mpos, msize) = (monitor.position(), monitor.size());
-        let x = mpos.x + (msize.width as i32 - size.width as i32) / 2;
-        let y = mpos.y + msize.height as i32 / 5;
+    remember_target();
+    MODE.store(MODE_BAR, Ordering::SeqCst);
+    let _ = w.set_size(LogicalSize::new(BAR_W, BAR_H));
+    // Top-centre of the monitor.
+    if let Some(m) = monitor_of(&w) {
+        let (pos, size, scale) = (m.position(), m.size(), m.scale_factor());
+        let x = pos.x + (size.width as i32 - (BAR_W * scale) as i32) / 2;
+        let y = pos.y + size.height as i32 / 6;
         let _ = w.set_position(PhysicalPosition::new(x, y));
     }
     let _ = w.show();
     let _ = w.set_focus();
+    let _ = app.emit("agya-mode", "bar");
     let _ = app.emit("bar-shown", ());
+}
+
+/// Shrink to (or appear as) the progress bubble in the top-right corner, without
+/// taking keyboard focus, so Agya can keep working in other apps.
+pub(crate) fn show_bubble(app: &AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    let was_visible = really_visible(&w);
+    if !was_visible {
+        remember_target();
+    }
+    MODE.store(MODE_BUBBLE, Ordering::SeqCst);
+    let _ = app.emit("agya-mode", "bubble");
+    let _ = w.set_size(LogicalSize::new(BUBBLE, BUBBLE));
+    if let Some(m) = monitor_of(&w) {
+        let (pos, size, scale) = (m.position(), m.size(), m.scale_factor());
+        // Clear of the screen edge (so it never looks cut off) and a little below the
+        // top so it doesn't cover title-bar buttons.
+        let x = pos.x + size.width as i32 - ((BUBBLE + 36.0) * scale) as i32;
+        let y = pos.y + (64.0 * scale) as i32;
+        let _ = w.set_position(PhysicalPosition::new(x, y));
+    }
+    if !was_visible {
+        if let Ok(h) = w.hwnd() {
+            win::show_no_activate(h.0 as isize);
+        }
+    }
 }
 
 fn toggle_bar(app: &AppHandle) {
@@ -74,13 +123,24 @@ fn toggle_bar(app: &AppHandle) {
 }
 
 fn bar_is_open(app: &AppHandle) -> bool {
-    app.get_webview_window("main")
-        .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+    app.get_webview_window("main").is_some_and(|w| really_visible(&w) && w.is_focused().unwrap_or(false))
+}
+
+/// Ask Windows directly: Tauri's own flag goes stale when we show the bubble with
+/// `win::show_no_activate` (needed so the bubble doesn't steal focus).
+fn really_visible(w: &tauri::WebviewWindow) -> bool {
+    w.hwnd().map(|h| win::is_visible(h.0 as isize)).unwrap_or_else(|_| w.is_visible().unwrap_or(false))
 }
 
 fn hide(app: &AppHandle) {
+    MODE.store(MODE_HIDDEN, Ordering::SeqCst);
+    let _ = app.emit("agya-mode", "hidden");
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
+        // Make sure it's really gone, however it was shown (see win::hide_window).
+        if let Ok(h) = w.hwnd() {
+            win::hide_window(h.0 as isize);
+        }
     }
 }
 
@@ -164,11 +224,18 @@ struct SubmitResult {
 async fn submit(text: String, state: State<'_, AppState>) -> Result<SubmitResult, String> {
     win::com_init();
     let t0 = Instant::now();
+    if router::clean(&text).is_empty() {
+        // Just "Hey Agya" (or only filler words): nothing to do, don't bother the AI.
+        return Ok(SubmitResult { mode: "instant", text: "I'm listening — what should I do?".into(), request_id: None, ms: 0 });
+    }
     let result = match router::route(&state.apps, &text) {
         Some(Ok(o)) => SubmitResult { mode: "instant", text: o.say, request_id: None, ms: 0 },
         Some(Err(e)) => SubmitResult { mode: "instant_error", text: e, request_id: None, ms: 0 },
         None => {
-            let id = state.brain.chat(&text)?;
+            // What the user is looking at, so "open the chats" or "this page" make sense.
+            let screen = actions::screen_context(&state.apps);
+            log!("screen: {screen}");
+            let id = state.brain.chat(&text, &screen)?;
             SubmitResult { mode: "brain", text: String::new(), request_id: Some(id), ms: 0 }
         }
     };
@@ -207,9 +274,82 @@ fn speak(text: String, state: State<'_, AppState>) {
     state.brain.speak(&text);
 }
 
+/// The user's Yes/No to a safety question (see confirm.rs).
+#[tauri::command]
+fn confirm_answer(id: u64, yes: bool) {
+    confirm::answer(id, yes);
+}
+
 #[tauri::command]
 fn stop_speaking(state: State<'_, AppState>) {
     state.brain.voice("stop_speaking");
+}
+
+/// The UI asks for a mode change: "bar" (expand), "bubble" (shrink) or "hidden".
+#[tauri::command]
+fn set_mode(mode: String, app: AppHandle) {
+    match mode.as_str() {
+        "bar" => show_bar(&app),
+        "bubble" => show_bubble(&app),
+        _ => hide(&app),
+    }
+}
+
+/// Lets the UI write a line to Agya's log (layout checks, UI errors).
+#[tauri::command]
+fn ui_log(msg: String) {
+    eprintln!("[ui] {msg}");
+}
+
+#[tauri::command]
+fn get_settings() -> serde_json::Value {
+    settings::snapshot()
+}
+
+/// Save model + voice settings, store/remove the API key, then restart the brain.
+#[tauri::command]
+async fn save_settings(
+    llm: serde_json::Map<String, serde_json::Value>,
+    voice: serde_json::Map<String, serde_json::Value>,
+    api_key: Option<String>,
+    clear_key: bool,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let preset = llm.get("preset").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    settings::update_section("llm", &llm)?;
+    settings::update_section("voice", &voice)?;
+    if clear_key {
+        settings::delete_key(&preset)?;
+    } else if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        settings::set_key(&preset, &key)?;
+    }
+    log!("settings saved (model: {} / {})", preset, llm.get("model").and_then(|v| v.as_str()).unwrap_or(""));
+    let brain = Arc::clone(&state.brain);
+    std::thread::spawn(move || {
+        brain.stop();
+        brain.start();
+    });
+    Ok(settings::snapshot())
+}
+
+/// List a provider's models and/or test it, without saving anything.
+#[tauri::command]
+async fn probe_llm(mut req: serde_json::Value, state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    if req["api_key"].as_str().unwrap_or("").is_empty() {
+        let preset = req["preset"].as_str().unwrap_or("").to_string();
+        req["api_key"] = serde_json::json!(settings::get_key(&preset).unwrap_or_default());
+    }
+    let brain = Arc::clone(&state.brain);
+    let (preset, test) = (req["preset"].as_str().unwrap_or("").to_string(), req["test"].as_bool().unwrap_or(false));
+    let result = tauri::async_runtime::spawn_blocking(move || brain.probe(req)).await.map_err(|e| e.to_string())??;
+    log!(
+        "probe {preset} ({}): ok={} models={} {}",
+        if test { "test" } else { "list" },
+        result["ok"],
+        result["models"].as_array().map_or(0, |m| m.len()),
+        result["error"].as_str().unwrap_or("")
+    );
+    Ok(result)
 }
 
 #[tauri::command]
@@ -251,7 +391,7 @@ pub fn run() {
             let apps = Arc::new(AppIndex::default());
             {
                 let apps = Arc::clone(&apps);
-                std::thread::spawn(move || apps.refresh(&data_dir().join("packaged_apps.json")));
+                std::thread::spawn(move || apps.refresh(&settings::data_dir().join("packaged_apps.json")));
             }
 
             let brain = Brain::new(handle.clone(), Arc::clone(&apps));
@@ -291,17 +431,47 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            // The bar hides when you click elsewhere, and the X never quits the app.
+            // Clicking elsewhere: if Agya is still working (or listening), shrink to the
+            // progress bubble; otherwise hide. The X never quits the app.
             WindowEvent::Focused(false) => {
-                let _ = window.hide();
+                if MODE.load(Ordering::SeqCst) != MODE_BAR {
+                    return;
+                }
+                // Decide a moment later: dropdowns (<select>, model list) are separate
+                // WebView2 popup windows and briefly take focus without the user leaving.
+                let app = window.app_handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let Some(w) = app.get_webview_window("main") else { return };
+                    if MODE.load(Ordering::SeqCst) != MODE_BAR || w.is_focused().unwrap_or(false) {
+                        return;
+                    }
+                    let fg = win::window_info(win::foreground_window());
+                    let to = fg.as_ref().map(|w| w.exe_stem()).unwrap_or_default();
+                    let ours = to.eq_ignore_ascii_case("msedgewebview2")
+                        || fg.is_some_and(|w| std::env::current_exe().is_ok_and(|me| me == w.exe));
+                    if ours {
+                        return;
+                    }
+                    let busy = app.state::<AppState>().brain.busy() || PTT.listening.load(Ordering::SeqCst);
+                    log!("bar lost focus to '{to}' -> {}", if busy { "bubble" } else { "hide" });
+                    if busy {
+                        show_bubble(&app);
+                    } else {
+                        hide(&app);
+                    }
+                });
             }
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.hide();
+                hide(window.app_handle());
             }
             _ => {}
         })
-        .invoke_handler(tauri::generate_handler![submit, cancel, hide_bar, status, listen, speak, stop_speaking])
+        .invoke_handler(tauri::generate_handler![
+            submit, cancel, hide_bar, status, listen, speak, stop_speaking, confirm_answer, set_mode, get_settings,
+            save_settings, probe_llm, ui_log
+        ])
         .build(tauri::generate_context!())
         .expect("error while building Agya");
 

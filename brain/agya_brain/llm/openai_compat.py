@@ -13,14 +13,28 @@ from typing import Any
 
 import httpx
 
-from .base import LLMError, LLMResponse, ToolCall, ToolSpec
+from .base import LLMError, LLMResponse, ToolCall, ToolSpec, vision_setting
+
+# Presets whose models generally accept images (others: set "vision": true in config.json).
+_VISION_PRESETS = {"openai", "gemini", "openrouter"}
 
 
 class OpenAICompatProvider:
     name = "openai_compat"
 
-    def __init__(self, model: str, base_url: str, api_key: str | None, temperature: float, timeout_s: float) -> None:
+    def __init__(
+        self,
+        model: str,
+        base_url: str,
+        api_key: str | None,
+        temperature: float,
+        timeout_s: float,
+        vision: bool | str = "auto",
+        preset: str = "",
+    ) -> None:
         self.model = model
+        v = vision_setting(vision)
+        self._vision = v if v is not None else preset in _VISION_PRESETS
         self.base_url = base_url.rstrip("/")
         self.temperature = temperature
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -39,6 +53,11 @@ class OpenAICompatProvider:
             return out
         if role == "tool":
             return {"role": "tool", "tool_call_id": msg["tool_call_id"], "content": msg["content"]}
+        if msg.get("images"):
+            parts: list[dict[str, Any]] = [{"type": "text", "text": msg["content"]}]
+            for img in msg["images"]:
+                parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}})
+            return {"role": role, "content": parts}
         return {"role": role, "content": msg["content"]}
 
     def chat(self, messages: list[dict[str, Any]], tools: list[ToolSpec]) -> LLMResponse:
@@ -70,6 +89,24 @@ class OpenAICompatProvider:
                 args = {}
             calls.append(ToolCall(id=raw.get("id", ""), name=fn.get("name", ""), arguments=args))
         return LLMResponse(content=(message.get("content") or "").strip(), tool_calls=calls)
+
+    def list_models(self) -> list[str]:
+        try:
+            resp = self._http.get(f"{self.base_url}/models")
+        except httpx.HTTPError as exc:
+            raise LLMError(f"Can't reach {self.base_url}") from exc
+        if resp.status_code == 401:
+            raise LLMError("The API key was rejected (401).")
+        if resp.status_code >= 400:
+            raise LLMError(f"Couldn't list models ({resp.status_code}): {resp.text[:200]}")
+        data = resp.json()
+        items = data.get("data", data.get("models", [])) if isinstance(data, dict) else data
+        ids = [str(m.get("id") or m.get("name", "")) for m in items if isinstance(m, dict)]
+        # Gemini's OpenAI-compatible endpoint returns ids like "models/gemini-…"
+        return sorted({i.removeprefix("models/") for i in ids if i})
+
+    def supports_vision(self) -> bool:
+        return self._vision
 
     def warmup(self) -> None:
         pass  # cloud models are always warm

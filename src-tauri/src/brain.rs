@@ -11,8 +11,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 pub struct Brain {
@@ -22,7 +24,17 @@ pub struct Brain {
     child: Mutex<Option<Child>>,
     ready: AtomicBool,
     model: Mutex<String>,
+    model_error: Mutex<String>,
+    wake_word: AtomicBool,
+    /// Set while we stop the brain on purpose (so it isn't auto-restarted).
+    stopping: AtomicBool,
+    /// Bumped on every start, so an old process's exit can't clobber a newer one.
+    generation: AtomicU64,
     next_id: AtomicU64,
+    /// Requests the LLM is still working on (the bar shrinks to a bubble while any run).
+    active: Mutex<HashSet<String>>,
+    /// Settings-panel probes waiting for an answer.
+    probes: Mutex<HashMap<String, mpsc::Sender<Value>>>,
 }
 
 pub fn emit(app: &AppHandle, kind: &str, request_id: Option<&str>, text: &str) {
@@ -59,7 +71,13 @@ impl Brain {
             child: Mutex::new(None),
             ready: AtomicBool::new(false),
             model: Mutex::new(String::new()),
+            model_error: Mutex::new(String::new()),
+            wake_word: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             next_id: AtomicU64::new(1),
+            active: Mutex::new(HashSet::new()),
+            probes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -68,13 +86,36 @@ impl Brain {
             "running": self.child.lock().unwrap().is_some(),
             "ready": self.ready.load(Ordering::SeqCst),
             "model": self.model.lock().unwrap().clone(),
+            "model_error": self.model_error.lock().unwrap().clone(),
+            "wake_word": self.wake_word.load(Ordering::SeqCst),
+            "busy": self.busy(),
         })
+    }
+
+    /// Is the LLM working on something right now?
+    pub fn busy(&self) -> bool {
+        !self.active.lock().unwrap().is_empty()
+    }
+
+    /// The brain went away: end every open task (so the UI's progress ring can't spin
+    /// forever) and reset any listening state.
+    fn fail_active(&self, reason: &str) {
+        let ids: Vec<String> = self.active.lock().unwrap().drain().collect();
+        for id in &ids {
+            emit(&self.app, "error", Some(id), reason);
+        }
+        let _ = self.app.emit("agya-voice", "idle");
+        if !ids.is_empty() {
+            log!("ended {} open task(s): {reason}", ids.len());
+        }
     }
 
     pub fn start(self: &Arc<Self>) {
         if self.child.lock().unwrap().is_some() {
             return;
         }
+        self.stopping.store(false, Ordering::SeqCst);
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let dir = brain_dir();
         let python = python_exe(&dir);
         log!("starting brain: {} -m agya_brain (in {})", python.display(), dir.display());
@@ -85,6 +126,8 @@ impl Brain {
             .env("PYTHONIOENCODING", "utf-8")
             // numpy's maths library otherwise reserves a buffer per CPU thread (~350 MB on 16 threads).
             .env("OPENBLAS_NUM_THREADS", "1")
+            // The chosen cloud model's key, from Windows Credential Manager (never on disk).
+            .env("AGYA_API_KEY", crate::settings::active_key().unwrap_or_default())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -118,17 +161,30 @@ impl Brain {
                 }
             }
             // stdout closed → the brain exited.
+            if me.generation.load(Ordering::SeqCst) != my_gen {
+                return; // a newer brain is already running
+            }
             me.ready.store(false, Ordering::SeqCst);
+            me.fail_active("Agya's AI process stopped unexpectedly. Please try again.");
             *me.stdin.lock().unwrap() = None;
             if let Some(mut c) = me.child.lock().unwrap().take() {
                 let _ = c.wait();
             }
-            log!("brain stopped");
-            emit(&me.app, "status", None, "Brain stopped. It restarts on your next command.");
+            if me.stopping.load(Ordering::SeqCst) {
+                log!("brain stopped");
+                return;
+            }
+            // It crashed: start it again (the wake word must keep listening).
+            log!("brain exited unexpectedly; restarting in 2 s");
+            emit(&me.app, "status", None, "Brain restarting…");
+            std::thread::sleep(Duration::from_secs(2));
+            me.start();
         });
     }
 
     pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.fail_active("Stopped because Agya restarted its AI (for example after changing the model).");
         self.send(&json!({ "type": "shutdown" }));
         *self.stdin.lock().unwrap() = None; // closing stdin also makes it exit
         if let Some(mut c) = self.child.lock().unwrap().take() {
@@ -150,16 +206,37 @@ impl Brain {
     }
 
     /// Send user text to the brain. Returns the request id used in later events.
-    pub fn chat(self: &Arc<Self>, text: &str) -> Result<String, String> {
+    pub fn chat(self: &Arc<Self>, text: &str, screen: &str) -> Result<String, String> {
         if self.stdin.lock().unwrap().is_none() {
             self.start();
         }
         let id = format!("r{}", self.next_id.fetch_add(1, Ordering::SeqCst));
-        if self.send(&json!({ "type": "chat", "request_id": id, "text": text })) {
+        self.active.lock().unwrap().insert(id.clone());
+        if self.send(&json!({ "type": "chat", "request_id": id, "text": text, "screen": screen })) {
             Ok(id)
         } else {
+            self.active.lock().unwrap().remove(&id);
             Err("The Python brain isn't running.".into())
         }
+    }
+
+    /// Settings panel: list models / test a connection. Blocks until the brain answers.
+    pub fn probe(self: &Arc<Self>, mut req: Value) -> Result<Value, String> {
+        if self.stdin.lock().unwrap().is_none() {
+            self.start();
+        }
+        let id = format!("p{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+        req["type"] = json!("probe");
+        req["probe_id"] = json!(id);
+        let (tx, rx) = mpsc::channel();
+        self.probes.lock().unwrap().insert(id.clone(), tx);
+        if !self.send(&req) {
+            self.probes.lock().unwrap().remove(&id);
+            return Err("The Python brain isn't running.".into());
+        }
+        let result = rx.recv_timeout(Duration::from_secs(45));
+        self.probes.lock().unwrap().remove(&id);
+        result.map_err(|_| "No answer from the model in 45 s.".to_string())
     }
 
     pub fn cancel(&self, request_id: &str) {
@@ -189,6 +266,8 @@ impl Brain {
                 let model = format!("{} / {}", msg["provider"].as_str().unwrap_or("?"), msg["model"].as_str().unwrap_or("?"));
                 log!("brain ready: {model}");
                 *self.model.lock().unwrap() = model.clone();
+                *self.model_error.lock().unwrap() = msg["error"].as_str().unwrap_or("").to_string();
+                self.wake_word.store(msg["wake_word"].as_bool().unwrap_or(false), Ordering::SeqCst);
                 emit(&self.app, "status", None, &format!("Brain ready · {model}"));
             }
             "tool_call" => {
@@ -197,7 +276,7 @@ impl Brain {
                 std::thread::spawn(move || {
                     let name = msg["name"].as_str().unwrap_or("");
                     let call_id = msg["call_id"].clone();
-                    let reply = match actions::run_tool(&me.apps, name, &msg["args"]) {
+                    let reply = match actions::run_tool(&me.app, &me.apps, name, &msg["args"]) {
                         Ok(result) => json!({ "type": "tool_result", "call_id": call_id, "ok": true, "result": result }),
                         Err(error) => json!({ "type": "tool_result", "call_id": call_id, "ok": false, "error": error }),
                     };
@@ -207,10 +286,30 @@ impl Brain {
             }
             "progress" | "final" | "error" | "voice_error" => {
                 let text = msg["text"].as_str().or(msg["message"].as_str()).unwrap_or("");
+                if kind != "progress" {
+                    log!("{kind} ({}): {text}", rid.unwrap_or("-"));
+                }
+                if matches!(kind, "final" | "error") {
+                    if let Some(rid) = rid {
+                        self.active.lock().unwrap().remove(rid);
+                    }
+                }
                 emit(&self.app, kind, rid, text);
             }
             "listening" => {
                 let _ = self.app.emit("agya-voice", "listening");
+            }
+            "wake_detected" => {
+                // "Hey Agya": show the bubble without stealing focus from the user's app.
+                log!("wake word heard");
+                crate::show_bubble(&self.app);
+                let _ = self.app.emit("agya-wake", ());
+            }
+            "probe_result" => {
+                let id = msg["probe_id"].as_str().unwrap_or("").to_string();
+                if let Some(tx) = self.probes.lock().unwrap().remove(&id) {
+                    let _ = tx.send(msg);
+                }
             }
             "level" => {
                 let _ = self.app.emit("agya-level", msg["value"].as_f64().unwrap_or(0.0));
@@ -226,7 +325,7 @@ impl Brain {
                 );
                 let _ = self.app.emit(
                     "agya-transcript",
-                    json!({ "text": text, "reason": msg["reason"], "ms": msg["ms"] }),
+                    json!({ "text": text, "reason": msg["reason"], "ms": msg["ms"], "source": msg["source"] }),
                 );
             }
             "pong" => {}

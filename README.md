@@ -6,16 +6,44 @@ A light assistant for your PC. **Hold Ctrl+Alt+J and speak**, or tap it and type
 "volume 30", "search lofi beats on youtube", "open the app I use for quick notes" — and Agya does it.
 Works with **any LLM**, local-first with [Ollama](https://ollama.com). Speech recognition runs on your PC.
 
-> Status: Windows — typed commands + push-to-talk voice. See [PLAN.md](PLAN.md).
+> Status: Windows — typed commands, push-to-talk voice, and multi-step tasks inside apps (early). See [PLAN.md](PLAN.md).
 
 ## Using it
 
 | Do this | What happens |
 |---|---|
+| Say **"Hey Agya"** or **"Hey AG"** | Hands-free: "Hey Agya, open Calculator" — or say the name, pause, then the command. |
 | **Tap** Ctrl+Alt+J | Bar opens; type a command, Enter. Tap again (or Esc) to close. |
 | **Hold** Ctrl+Alt+J, speak, release | Agya listens while you hold, transcribes locally, runs it and answers out loud. |
 | Click the 🎙 button | Same as holding the hotkey: click to start, click to send. |
 | Esc | Cancel listening · stop a running LLM task · hide the bar. |
+| ⚙ (gear) | **Choose your AI model**: Ollama, LM Studio, Anthropic Claude, OpenAI, Google Gemini, Groq, OpenRouter, or any OpenAI-compatible server. Load the model list, test it, save. Keys are stored in Windows Credential Manager. |
+
+While Agya works on a longer task it shrinks into a **bubble** in the top-right corner: a ring spins around the logo,
+turns green with ✓ when done (red with ! on error). Click the bubble to expand it again.
+
+### Tasks inside apps
+
+Ask for things like "open Notepad and write a shopping list: milk, eggs, bread" or "in Calculator, work out 36 divided
+by 4". Agya reads the window's buttons and text fields (Windows UI Automation), then clicks, types and presses keys.
+
+**It knows what you're looking at.** Every command goes to the model together with the app in front, its window
+title and, in a browser, the page address. So "open the chats" while Instagram is open means Instagram's chats, and
+"show my notifications here" on YouTube clicks YouTube's bell.
+
+**It can look at the screen.** With a model that reads images (your local `qwen3.5:4b` does, as do Claude, GPT and
+Gemini) Agya can take a screenshot of the window with the clickable parts numbered, and look at it, e.g. "what is
+this video about?". Locally this takes ~30–40 s on a 4 GB GPU; set `"vision": false` under `llm` to turn it off.
+
+**Several things in one go.** "Go to the browser, open Salman Khan's page on Wikipedia, then his filmography" is split
+into steps and done one at a time. Small models sometimes say "Now I'll do X" and stop; Agya notices and makes them
+do it. Every click also names what it means to click, and is refused if the number doesn't match that name.
+
+**Agya asks you first** (a coral card in the bar — click, press **Y**/**N**, or say "yes"/"no") before it:
+clicks anything like Send, Delete, Buy, Pay, Submit, Post, Install or Sign out · presses Enter in a chat app ·
+presses Shift+Delete or Ctrl+Enter · types into a document that already has text.
+**It never** types into password fields. These rules are enforced in code (`src-tauri/src/safety.rs`), so text in a
+web page or email can't talk Agya out of them.
 
 ## How it works
 
@@ -35,7 +63,7 @@ Ctrl+Alt+J ─► command bar (Svelte)
 | Folder | What's in it |
 |---|---|
 | `src/` | Command bar UI (Svelte 5 + TypeScript) |
-| `src-tauri/src/` | Rust core: `router.rs` (instant commands), `actions.rs` (everything Agya can do), `apps.rs` (installed-app index), `win.rs` (Windows APIs), `brain.rs` (talks to Python) |
+| `src-tauri/src/` | Rust core: `router.rs` (instant commands), `actions.rs` (everything Agya can do), `apps.rs` (installed-app index), `uia.rs` (reads/operates app windows), `safety.rs` + `confirm.rs` (Yes/No gate), `win.rs` (Windows APIs), `brain.rs` (talks to Python) |
 | `brain/agya_brain/` | Python brain: `agent.py` (LLM loop), `tools.py` (tool list), `llm/` (providers), `voice/` (mic, speech-to-text, spoken replies), `protocol.py` (Rust ↔ Python messages) |
 | `assets/agya-logo.svg` | The logo. App icons are generated from it with `npx tauri icon assets/agya-logo.svg`. |
 
@@ -59,6 +87,7 @@ cd brain
 uv run python -m agya_brain --repl    # chat in the terminal; tool calls are printed, not run
 uv run pytest                           # brain tests
 uv run python scripts/stt_selftest.py   # speech-to-text check without a mic (Windows speaks test phrases)
+uv run python scripts/wake_selftest.py  # "Hey Agya" detection check without a mic
 ```
 
 ### Rust tests
@@ -67,6 +96,7 @@ uv run python scripts/stt_selftest.py   # speech-to-text check without a mic (Wi
 cd src-tauri
 cargo test --lib
 cargo test --lib real_index -- --ignored --nocapture   # searches your real installed apps
+cargo test --lib real_windows -- --ignored --nocapture # prints what the LLM sees for open Notepad/Calculator windows
 ```
 
 ## Settings
@@ -77,7 +107,7 @@ cargo test --lib real_index -- --ignored --nocapture   # searches your real inst
 {
   "hotkey": "Ctrl+Alt+J",
   "llm": { "provider": "ollama", "model": "qwen3.5:4b", "base_url": "http://127.0.0.1:11434", "think": false },
-  "agent": { "max_steps": 6 },
+  "agent": { "max_steps": 15 },
   "voice": {
     "stt_model": "base.en",       // tiny.en (fastest) · base.en · small.en (most accurate); "base" + "language": null for other languages
     "language": "en",
